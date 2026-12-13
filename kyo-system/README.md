@@ -69,7 +69,7 @@ val scalaFiles =
     }
 ```
 
-### Typed channels
+### Typed channels and durable replacement
 
 Positioned channels are acquired directly from a backend and owned by `Scope`. Read, write, and
 read-write channels expose only their corresponding capabilities. `WriteOpen` makes file existence
@@ -84,6 +84,30 @@ val positioned =
             channel.writeAt(0L, Span.from(Array[Byte](1, 2, 3))).andThen(channel.readAt(0L, 3))
         }
     }
+```
+
+Use `durableReplace` when the target must be replaced through a sibling temporary file, a synced
+write channel, a required atomic move, and a parent-directory sync. The target must be absent or a
+regular file; a directory or a link fails before anything changes. Unsupported atomic replacement
+fails instead of silently falling back. Newly created parent entries are synced through the first
+existing ancestor. Directory sync failures are reported even when replacement has already occurred;
+platforms that cannot sync directories, including Windows, cannot promise durable replacement.
+
+Host replacement preserves the existing regular file's owner, group, permission bits, and access
+ACLs. For an existing file, the temporary starts with restrictive access; permissions are restored
+and verified before sync and replacement. Missing targets use normal new-file permissions.
+Unsupported access controls fail before replacing the target. Permission
+changes made concurrently by another process are not serialized. Host durable operations use the
+bundled native helper through `kyo-ffi`. Node.js and Wasm hosts require `koffi` and a native helper
+for their OS and architecture, selected with `KYO_FFI_KYO_SYSTEM_DURABLE_PATH` or the
+[`kyo-ffi` native loader](../kyo-ffi/README.md).
+
+```scala
+import kyo.*
+
+val durable = Path.run {
+    Path("state.bin").durableReplace(Span.from(Array[Byte](1, 2, 3)))
+}
 ```
 
 ### Locks and watchers
@@ -386,8 +410,9 @@ val result: Result[FileSystemException, String] < Sync =
 ```
 
 `CommandException` is the sealed hierarchy for pre-launch failures:
-- `ProgramNotFoundException(command)`: raised when the executable is not found on `$PATH`
-- `PermissionDeniedException(command)`: raised when the caller lacks execute permission
+
+- `ProgramNotFoundException(command)`: raised when the executable path does not exist or the program is not found on `$PATH`
+- `PermissionDeniedException(command)`: raised when the executable path names a directory or the caller lacks execute permission
 - `WorkingDirectoryNotFoundException(path)`: raised when the configured `cwd` does not exist
 
 ## Standard directories
@@ -489,6 +514,8 @@ val count: String < (Async & Abort[CommandException]) =
 val piped: String < (Async & Abort[CommandException]) =
     Command("sh", "-c", "grep ERROR var/log/app.log | wc -l").text
 ```
+
+On Unix, an executable path such as `./tool` is resolved from the configured `cwd`. An absolute executable path is independent of `cwd`.
 
 Builder methods compose in any order, each returning a new `Command`:
 
