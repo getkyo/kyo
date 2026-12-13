@@ -396,13 +396,14 @@ lazy val kyoJVM: Project = project
         `kyo-settings`,
         // Document everything kyoJVM aggregates, minus the projects that have
         // no public API surface or cannot produce Scala 3 scaladoc:
-        //   - kyo-bench:    benchmarks, not public API
+        //   - kyo-bench, kyo-kernel-bench: benchmarks, not public API
         //   - kyo-examples: examples, not public API
         //   - kyo-compat:   meta-aggregator; individual kyo-compat-*
         //                   bindings are included via the aggregate set
         ScalaUnidoc / unidoc / unidocProjectFilter :=
             inAggregates(kyoJVM) -- inProjects(
                 `kyo-bench`.jvm,
+                `kyo-kernel-bench`,
                 `kyo-examples`.jvm,
                 `kyo-compat-plugin`,
                 `kyo-test-api`.jvm,
@@ -1042,13 +1043,15 @@ lazy val `kyo-kernel` =
         .wasmSettings(`wasm-settings`)
 
 // JMH benchmarks for kyo-kernel. A separate unpublished project so JMH and the cross-framework
-// comparison libraries never reach kyo-kernel's published POM.
+// comparison libraries never reach kyo-kernel's published POM. No doctests: the plugin would pick
+// up the parent kyo-kernel/README.md, which kyo-kernelJVM already validates with the fresh driver
+// its blocks need.
 lazy val `kyo-kernel-bench` =
     project
         .in(file("kyo-kernel/bench"))
         .enablePlugins(JmhPlugin)
         .dependsOn(`kyo-kernel`.jvm)
-        .disablePlugins(MimaPlugin)
+        .disablePlugins(MimaPlugin, KyoDoctestPlugin)
         .settings(
             `kyo-settings`,
             publish / skip := true,
