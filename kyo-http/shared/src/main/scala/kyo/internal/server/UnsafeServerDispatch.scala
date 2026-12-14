@@ -324,12 +324,17 @@ private[kyo] object UnsafeServerDispatch:
                     // otherwise Connection: close and tear the connection down.
                     answerAndContinue(request, bodySpan, () => writeBadRequest(streamCtx))
                 else
-                    val cl  = request.contentLength
-                    val max = readBufferCapacity(config.maxContentLength)
+                    val cl     = request.contentLength
+                    val max    = readBufferCapacity(config.maxContentLength)
+                    val method = request.method
+                    val found  = router.findParsed(method, request, lookup)
 
-                    // Reject before routing if the declared body exceeds the limit. Both Content-Length and Transfer-Encoding is already
+                    // Reject before dispatch if the declared body exceeds the limit. Both Content-Length and Transfer-Encoding is already
                     // 400'd upstream (RFC 9112 section 9.5); the `!request.isChunked` guard skips a chunked body, whose length no header declares.
-                    if cl > max && !request.isChunked then
+                    // A streaming route is exempt, as it is for a chunked body: its handler reads the body as it arrives and holds none of it,
+                    // so maxContentLength, the bound on a body held in memory, does not apply to it.
+                    val streamed = found.isSuccess && lookup.isStreamingRequest
+                    if cl > max && !request.isChunked && !streamed then
                         // The over-limit body is never consumed (417 withholds it, 413 declined it), so the connection
                         // cannot be reused: answerAndContinue closes it (RFC 9112 section 9.3). The 417-vs-413
                         // selection on expectContinue is preserved.
@@ -341,8 +346,7 @@ private[kyo] object UnsafeServerDispatch:
                                 else writePayloadTooLarge(streamCtx)
                         )
                     else
-                        val method = request.method
-                        router.findParsed(method, request, lookup) match
+                        found match
                             case Result.Success(()) =>
                                 // A body still on the wire is the peer's to deliver: the timer bounds its silence.
                                 if streamCtx.phase == Http1StreamContext.ReadPhase.BodyPending then startIdleTimer()
@@ -710,6 +714,54 @@ private[kyo] object UnsafeServerDispatch:
         // re-parsing via string interpolation to avoid unnecessary allocation.
         val queryParam = buildQueryParam(request, path)
 
+        // Serves a request whose body is streamed as it arrives. The handler is decoded first, which reads no body byte: a path that
+        // fails to decode moves to the next registered candidate, as for a buffered body. `fault` is why the body ended early, and
+        // `bodyOwed` whether part of it is still on the connection.
+        @tailrec def serveStreamed(
+            current: HttpHandler[?, ?, ?],
+            currentCaptures: Dict[String, String],
+            bodyStream: Stream[Span[Byte], Async & Abort[HttpException]],
+            fault: AtomicRef[Maybe[Throwable]],
+            bodyOwed: Boolean < Sync
+        ): Unit < Async =
+            current.serveStreaming(
+                currentCaptures,
+                queryParam,
+                headers,
+                bodyStream,
+                readBufferCapacity(config.maxMultipartPartSize),
+                path,
+                method
+            ) match
+                case Result.Failure(_: HttpPathDecodeException) if router.advanceToNextCandidate(lookup) =>
+                    serveStreamed(
+                        router.endpoint(lookup),
+                        buildCaptures(request, lookup, router.captureNames(lookup)),
+                        bodyStream,
+                        fault,
+                        bodyOwed
+                    )
+                case Result.Failure(error) =>
+                    writeDecodeError(streamCtx, error)
+                case Result.Panic(e) =>
+                    Log.error("UnsafeServerDispatch: serve decode panic", e).andThen(
+                        Sync.Unsafe.defer(writeInternalError(streamCtx))
+                    )
+                case Result.Success(handlerComputation) =>
+                    // A handler that settles with part of its body still on the connection (an early answer, a filter's refusal)
+                    // ends the connection, and its answer is the place to say so (RFC 9112 section 9.6): a peer that is not told
+                    // would send its next request on a connection about to close. The mark is made once the handler settles,
+                    // before its answer is encoded. A streamed answer that reads the body itself is therefore announced as the
+                    // connection's last as well, which costs the connection's reuse and nothing else.
+                    // Unsafe: marks the connection for closure on the handler's fiber, before the answer's head reads the mark.
+                    val announced =
+                        Sync.ensure(bodyOwed.map(owed => if owed then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit))(
+                            handlerComputation
+                        )
+                    dispatchHandler(announced, current, streamCtx, isHead, config, clock, Present(fault))
+            end match
+        end serveStreamed
+
         if lookup.isStreamingRequest && request.isChunked then
             // Chunked streaming: decode chunked framing via ChunkedBodyDecoder
             // into a temporary channel, then stream from that channel.
@@ -762,36 +814,34 @@ private[kyo] object UnsafeServerDispatch:
                                     case Absent                    => Kyo.unit
                                 }
                             }
-                            val serveResult =
-                                endpoint.serveStreaming(
-                                    captures,
-                                    queryParam,
-                                    headers,
-                                    bodyStream,
-                                    readBufferCapacity(config.maxMultipartPartSize),
-                                    path,
-                                    method
-                                )
                             // Unsafe: marks the connection for closure on the handler's fiber, before its completion reads the mark.
                             // The decode is stopped before `decoded` is read: a decode that had already reached the terminal chunk stays
                             // decoded, one still running is interrupted and the body stays owed.
                             val settle = decoderFiber.interrupt.andThen(decoded.get).map { d =>
                                 if !d then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
                             }
-                            Sync.ensure(settle) {
-                                serveResult match
-                                    case Result.Failure(error) =>
-                                        writeDecodeError(streamCtx, error)
-                                    case Result.Panic(e) =>
-                                        Log.error("UnsafeServerDispatch: serve decode panic", e).andThen(
-                                            Sync.Unsafe.defer(writeInternalError(streamCtx))
-                                        )
-                                    case Result.Success(handlerComputation) =>
-                                        dispatchHandler(handlerComputation, endpoint, streamCtx, isHead, config, clock, Present(fault))
-                                end match
-                            }
+                            Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, decoded.get.map(!_)))
                         }
                     }
+                }
+            }
+        else if lookup.isStreamingRequest && request.contentLength > 0 then
+            // Content-Length streaming: the body is read from the connection as the handler pulls it, so a body larger than
+            // maxContentLength streams without being held, and a handler can answer before the peer has sent all of it. Bytes past the
+            // declared length are the next request's. `received` says whether the body's last byte was read; until it is, the rest of
+            // the body is on the connection, and a keep-alive restart would read it as the next request (RFC 9112 section 9.3).
+            val initialBytes = streamCtx.takeBodySpan()
+            AtomicRef.initWith[Maybe[Throwable], Unit, Async & Scope](Absent) { fault =>
+                AtomicBoolean.initWith(false) { received =>
+                    val bodyStream = Stream[Span[Byte], Async & Abort[HttpException]] {
+                        emitContentLengthBody(streamCtx, initialBytes, request.contentLength, fault, received)
+                    }
+                    // Unsafe: marks the connection for closure on the handler's fiber, before its completion reads the mark. The close
+                    // drains the body the handler left unread before it reclaims the connection.
+                    val settle = received.get.map { r =>
+                        if !r then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
+                    }
+                    Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, received.get.map(!_)))
                 }
             }
         else
@@ -1030,6 +1080,54 @@ private[kyo] object UnsafeServerDispatch:
                 }
         }
     end dispatchHandler
+
+    /** Emits a Content-Length request body as the handler pulls it: `pending`, the bytes that arrived with the head, then reads from the
+      * connection until `remaining` more bytes have been emitted. The body's last byte is recorded in `received` and the connection's
+      * read phase before it is emitted, since a handler that has what it needs may stop pulling there; any bytes read past it are the
+      * next request's. A connection that closes first fails the stream with a truncated-body fault, recorded in `fault` so that a
+      * handler failing with it is not answered: the peer is gone.
+      */
+    private def emitContentLengthBody(
+        streamCtx: Http1StreamContext,
+        pending: Span[Byte],
+        remaining: Int,
+        fault: AtomicRef[Maybe[Throwable]],
+        received: AtomicBoolean
+    )(using Frame): Unit < (Emit[Chunk[Span[Byte]]] & Async & Abort[HttpException]) =
+        if pending.size >= remaining then
+            // Unsafe: hands the bytes past the body to the connection's context and ends the body phase before the flag the settle reads.
+            Sync.Unsafe.defer {
+                if pending.size > remaining then streamCtx.setLeftover(pending.slice(remaining, pending.size))
+                streamCtx.bodyComplete()
+            }.andThen(received.set(true)).andThen {
+                if remaining > 0 then Emit.value(Chunk(if pending.size == remaining then pending else pending.slice(0, remaining)))
+                else Kyo.unit
+            }
+        else
+            val emitted = if pending.isEmpty then Kyo.unit else Emit.value(Chunk(pending))
+            emitted.andThen {
+                // Bytes already in hand are taken without announcing a wait: the idle timer reads the announcement on its own carrier,
+                // and a wait announced for a take that returns at once would read as the peer's silence.
+                val inbound = streamCtx.bodyChannel.safe
+                Abort.run[Closed](
+                    inbound.poll.map {
+                        case Present(span) => span
+                        case Absent        => Sync.Unsafe.defer(streamCtx.awaitPeer()).andThen(inbound.take)
+                    }
+                ).map {
+                    case Result.Success(span) =>
+                        // Unsafe: counts the read for the idle timer.
+                        Sync.Unsafe.defer(streamCtx.noteBodyProgress()).andThen(
+                            emitContentLengthBody(streamCtx, span, remaining - pending.size, fault, received)
+                        )
+                    case Result.Failure(_: Closed) =>
+                        val truncated = HttpConnectionClosedException(HttpConnectionClosedException.Phase.BodyTruncated)
+                        fault.set(Present(truncated)).andThen(Abort.fail(truncated))
+                    case Result.Panic(t) => Abort.panic(t)
+                }
+            }
+        end if
+    end emitContentLengthBody
 
     /** Puts one span of a streamed response, the wait for the peer to take it bounded by the idle timeout: a peer that takes nothing for a
       * whole window has stopped reading, and the timer that bounds the wait for a buffered answer to be read covers no put made on the
