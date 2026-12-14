@@ -715,12 +715,14 @@ private[kyo] object UnsafeServerDispatch:
         val queryParam = buildQueryParam(request, path)
 
         // Serves a request whose body is streamed as it arrives. The handler is decoded first, which reads no body byte: a path that
-        // fails to decode moves to the next registered candidate, as for a buffered body. `fault` is why the body ended early.
+        // fails to decode moves to the next registered candidate, as for a buffered body. `fault` is why the body ended early, and
+        // `bodyOwed` whether part of it is still on the connection.
         @tailrec def serveStreamed(
             current: HttpHandler[?, ?, ?],
             currentCaptures: Dict[String, String],
             bodyStream: Stream[Span[Byte], Async & Abort[HttpException]],
-            fault: AtomicRef[Maybe[Throwable]]
+            fault: AtomicRef[Maybe[Throwable]],
+            bodyOwed: Boolean < Sync
         ): Unit < Async =
             current.serveStreaming(
                 currentCaptures,
@@ -732,7 +734,13 @@ private[kyo] object UnsafeServerDispatch:
                 method
             ) match
                 case Result.Failure(_: HttpPathDecodeException) if router.advanceToNextCandidate(lookup) =>
-                    serveStreamed(router.endpoint(lookup), buildCaptures(request, lookup, router.captureNames(lookup)), bodyStream, fault)
+                    serveStreamed(
+                        router.endpoint(lookup),
+                        buildCaptures(request, lookup, router.captureNames(lookup)),
+                        bodyStream,
+                        fault,
+                        bodyOwed
+                    )
                 case Result.Failure(error) =>
                     writeDecodeError(streamCtx, error)
                 case Result.Panic(e) =>
@@ -740,7 +748,17 @@ private[kyo] object UnsafeServerDispatch:
                         Sync.Unsafe.defer(writeInternalError(streamCtx))
                     )
                 case Result.Success(handlerComputation) =>
-                    dispatchHandler(handlerComputation, current, streamCtx, isHead, config, clock, Present(fault))
+                    // A handler that settles with part of its body still on the connection (an early answer, a filter's refusal)
+                    // ends the connection, and its answer is the place to say so (RFC 9112 section 9.6): a peer that is not told
+                    // would send its next request on a connection about to close. The mark is made once the handler settles,
+                    // before its answer is encoded. A streamed answer that reads the body itself is therefore announced as the
+                    // connection's last as well, which costs the connection's reuse and nothing else.
+                    // Unsafe: marks the connection for closure on the handler's fiber, before the answer's head reads the mark.
+                    val announced =
+                        Sync.ensure(bodyOwed.map(owed => if owed then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit))(
+                            handlerComputation
+                        )
+                    dispatchHandler(announced, current, streamCtx, isHead, config, clock, Present(fault))
             end match
         end serveStreamed
 
@@ -802,7 +820,7 @@ private[kyo] object UnsafeServerDispatch:
                             val settle = decoderFiber.interrupt.andThen(decoded.get).map { d =>
                                 if !d then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
                             }
-                            Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault))
+                            Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, decoded.get.map(!_)))
                         }
                     }
                 }
@@ -823,7 +841,7 @@ private[kyo] object UnsafeServerDispatch:
                     val settle = received.get.map { r =>
                         if !r then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
                     }
-                    Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault))
+                    Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, received.get.map(!_)))
                 }
             }
         else

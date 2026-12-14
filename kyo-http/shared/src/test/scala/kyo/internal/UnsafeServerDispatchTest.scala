@@ -3120,6 +3120,7 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                     sendRequest(inbound, chunkedHead("sink"))
                     collectResponse(outbound).map { first =>
                         assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("sunk"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"the answer must announce the close, observed: $first")
                         tc.awaitPendingSleeper(lingering).andThen {
                             sendRequest(inbound, "5\r\nhello\r\n0\r\n\r\n" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
                         }
@@ -3393,6 +3394,7 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                     sendRequest(inbound, head("sink", 10) + "hello")
                     collectResponse(outbound).map { first =>
                         assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("sunk"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"the answer must announce the close, observed: $first")
                         tc.awaitPendingSleeper(lingering).andThen {
                             sendRequest(inbound, "world" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
                         }
