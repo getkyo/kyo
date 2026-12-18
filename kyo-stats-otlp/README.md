@@ -201,6 +201,8 @@ On JVM and Scala Native, the background fibers start in the `OTLPTraceExporter` 
 //   Status.Error(message)                   ->  StatusError (2), message preserved
 ```
 
+Attributes added with `setAttributes` after the span starts are exported with the initial ones when the span ends; calls after `end` change nothing that is exported. Only the first `end` exports the span, so ending it twice does not produce a duplicate.
+
 Span, event, and metric attributes map to OTLP `KeyValue` entries. List attributes use `arrayValue`, preserving element types, commas within strings, and empty lists. Repeated attribute names use their last value.
 
 ## Exporting metrics

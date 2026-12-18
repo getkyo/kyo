@@ -49,7 +49,7 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
 
     OTLPInitPlatform.triggerStart(this)
 
-    /** Creates a new span and returns an unsafe handle for recording events, setting status, and ending the span.
+    /** Creates a new span and returns an unsafe handle for recording events, setting status, adding attributes, and ending the span.
       *
       * If a `Propagatable` parent is provided the child inherits the parent's trace ID and links via `parentSpanId`. Otherwise a fresh
       * trace ID is generated. The span is enqueued for export when `end()` is called on the returned handle.
@@ -61,9 +61,9 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
       * @param parent
       *   Optional parent span for trace propagation
       * @param attributes
-      *   Initial span attributes
+      *   Initial span attributes; `setAttributes` on the returned handle adds to them until `end()`
       * @return
-      *   An `UnsafeTraceSpan` handle — call `end()` to finalize and enqueue for export
+      *   An `UnsafeTraceSpan` handle: call `end()` to finalize and enqueue for export
       */
     def startSpan(
         scope: List[String],
@@ -87,7 +87,7 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
             scope,
             name,
             startNanos,
-            KeyValue.of(attributes)
+            attributes
         )
     end startSpan
 
@@ -98,16 +98,28 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
         scope: List[String],
         name: String,
         startNanos: Long,
-        attrs: Seq[KeyValue]
+        initialAttributes: Attributes
     ) extends UnsafeTraceSpan with UnsafeTraceSpan.Propagatable:
         private val events                                       = new ConcurrentLinkedQueue[SpanEvent]()
         @volatile private var spanStatus: UnsafeTraceSpan.Status = UnsafeTraceSpan.Status.Unset
+        // Attributes accumulate in call order; KeyValue.of normalizes them at export, so a later value for a name replaces an earlier one.
+        // end() exports a snapshot, so a call after it changes nothing that is exported.
+        private val attributes = AtomicRef.Unsafe.init(initialAttributes)
+        // Only the first end() exports the span, as in OpenTelemetry; a later call would enqueue a duplicate.
+        private val ended = AtomicBoolean.Unsafe.init
 
         def setStatus(status: UnsafeTraceSpan.Status)(using AllowUnsafe): Unit =
             spanStatus = status
 
+        override def setAttributes(a: Attributes)(using AllowUnsafe): Unit =
+            if a.get.nonEmpty then
+                discard(attributes.updateAndGet(_.add(a)))
+
         // UnsafeTraceSpan (kyo-stats-registry) can't have Frame
         def end(now: java.time.Instant)(using AllowUnsafe): Unit =
+            if ended.compareAndSet(false, true) then enqueue(now)
+
+        private def enqueue(now: java.time.Instant)(using AllowUnsafe): Unit =
             given Frame  = Frame.internal
             val endNanos = Instant.fromJava(now).toDuration.toNanos
             val status   = (spanStatus: UnsafeTraceSpan.Status) match
@@ -122,7 +134,7 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
                 kind = OTLPModel.SpanKindInternal,
                 startTimeUnixNano = startNanos.toString,
                 endTimeUnixNano = endNanos.toString,
-                attributes = attrs,
+                attributes = KeyValue.of(attributes.get()),
                 events = drainEvents(),
                 status = status
             )
@@ -134,7 +146,7 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
                         case _ => ()
                 case _ => droppedSpansCounter.unsafe.inc()
             end match
-        end end
+        end enqueue
 
         def event(name: String, a: Attributes, now: java.time.Instant)(using AllowUnsafe): Unit =
             val eventNanos = Instant.fromJava(now).toDuration.toNanos
@@ -215,14 +227,27 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
             case Result.Failure(_) => Log.warn("OTLP shutdown flush timed out")
         }
 
+    // Two lowercase hex digits per byte, read from the byte's unsigned value. Formatting a Byte with "%02x" is not portable:
+    // Scala.js widens a negative byte to a 32-bit int and prints eight digits, which produced invalid trace and span IDs there.
     private def randomHex(bytes: Int): String =
         val buf = new Array[Byte](bytes)
         java.util.concurrent.ThreadLocalRandom.current().nextBytes(buf)
-        buf.map(b => String.format("%02x", Byte.box(b))).mkString
+        val out = new Array[Char](bytes * 2)
+        @scala.annotation.tailrec
+        def loop(i: Int): Unit =
+            if i < bytes then
+                val b = buf(i) & 0xff
+                out(i * 2) = OTLPTraceExporter.hexDigits(b >>> 4)
+                out(i * 2 + 1) = OTLPTraceExporter.hexDigits(b & 0xf)
+                loop(i + 1)
+        loop(0)
+        new String(out)
     end randomHex
 end OTLPTraceExporter
 
 object OTLPTraceExporter:
+    private val hexDigits: Array[Char] = "0123456789abcdef".toCharArray
+
     /** Creates a new OTLP trace exporter with the given configuration. Initializes internal channels and starts background fibers. */
     def init(config: OTLPConfig)(using AllowUnsafe): OTLPTraceExporter =
         new OTLPTraceExporter(config)
