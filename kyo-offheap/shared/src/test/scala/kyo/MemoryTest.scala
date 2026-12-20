@@ -115,6 +115,17 @@ class MemoryTest extends kyo.test.Test[Any]:
         }
     }
 
+    "copy to an overlapping range of the same memory" in {
+        Arena.run {
+            for
+                mem <- Memory.init[Int](5)
+                _   <- Kyo.foreachDiscard(Chunk(0, 1, 2, 3, 4))(i => mem.set(i, i + 1))
+                _   <- mem.copyTo(mem, 0, 1, 4)
+                r   <- mem.fold(Chunk.empty[Int])(_.append(_))
+            yield assert(r == Chunk(1, 1, 2, 3, 4))
+        }
+    }
+
     "unsafe" - {
 
         "get/set" in {
@@ -163,7 +174,67 @@ class MemoryTest extends kyo.test.Test[Any]:
         for
             mem <- Arena.run(Memory.init[Int](5))
             r   <- Abort.run(Arena.run(mem.get(0)))
-        yield assert(r.isPanic)
+        yield assert(r.panic.exists(_.isInstanceOf[IllegalStateException]))
+    }
+
+    "bounds" - {
+        "a read past the end fails with IndexOutOfBoundsException" in {
+            Arena.run {
+                for
+                    mem <- Memory.init[Int](3)
+                    r   <- Abort.run(mem.get(3))
+                yield assert(r.panic.exists(_.isInstanceOf[IndexOutOfBoundsException]))
+            }
+        }
+
+        "a write past the end of a view fails with IndexOutOfBoundsException and leaves the memory behind it alone" in {
+            Arena.run {
+                for
+                    mem  <- Memory.init[Short](4)
+                    view <- mem.view(0, 3)
+                    r    <- Abort.run(view.set(3, 7.toShort))
+                    v    <- mem.get(3)
+                yield
+                    assert(r.panic.exists(_.isInstanceOf[IndexOutOfBoundsException]))
+                    assert(v == 0.toShort)
+            }
+        }
+
+        "a view past the end fails with IndexOutOfBoundsException" in {
+            Arena.run {
+                for
+                    mem <- Memory.init[Long](2)
+                    r   <- Abort.run(mem.view(1, 2))
+                yield assert(r.panic.exists(_.isInstanceOf[IndexOutOfBoundsException]))
+            }
+        }
+
+        "an empty memory has size 0 and refuses every index" in {
+            Arena.run {
+                for
+                    mem <- Memory.init[Int](0)
+                    r   <- Abort.run(mem.get(0))
+                yield
+                    assert(mem.size == 0L)
+                    assert(r.panic.exists(_.isInstanceOf[IndexOutOfBoundsException]))
+            }
+        }
+
+        "a negative size fails with IllegalArgumentException" in {
+            Arena.run {
+                Abort.run(Memory.init[Int](-1)).map(r => assert(r.panic.exists(_.isInstanceOf[IllegalArgumentException])))
+            }
+        }
+
+        "a copy past the end fails with IndexOutOfBoundsException" in {
+            Arena.run {
+                for
+                    source <- Memory.init[Int](2)
+                    target <- Memory.init[Int](2)
+                    r      <- Abort.run(source.copyTo(target, 0, 1, 2))
+                yield assert(r.panic.exists(_.isInstanceOf[IndexOutOfBoundsException]))
+            }
+        }
     }
 
     "other supported layouts" - {
