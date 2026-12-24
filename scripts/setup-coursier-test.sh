@@ -34,6 +34,7 @@ set -euo pipefail
 [ "$INPUT_APPS" = sbt ]
 [ "$INPUT_USECONTAINERIMAGE" = false ]
 [ "$INPUT_DISABLEDEFAULTREPOS" = false ]
+[ "$INPUT_REQUIRECHECKSUM" = false ]
 count=$(cat "$STUB_STATE/setups" 2>/dev/null || echo 0)
 count=$((count + 1))
 echo "$count" > "$STUB_STATE/setups"
@@ -69,7 +70,7 @@ run_case() {
     [ "$(cat "$state/downloads")" -eq "$downloads" ]
     [ "$(cat "$state/setups" 2>/dev/null || echo 0)" -eq "$setups" ]
     [ "$(wc -l < "$state/urls" | tr -d ' ')" -eq "$downloads" ]
-    [ "$(sort -u "$state/urls")" = 'https://raw.githubusercontent.com/coursier/setup-action/fd1707a76b027efdfb66ca79318b4d29b72e5a02/dist/index.js' ]
+    [ "$(sort -u "$state/urls")" = 'https://raw.githubusercontent.com/coursier/setup-action/d5a17f9aaeb260f9ba336a5b582fb49f79c64ac4/dist/index.js' ]
     if [ "$sleeps" -eq 0 ]; then
         [ ! -e "$state/sleeps" ]
     else
