@@ -1,7 +1,6 @@
 package kyo.net.internal.posix
 
 import kyo.AllowUnsafe
-import kyo.Chunk
 import kyo.Fiber
 import kyo.ffi.Buffer
 import kyo.ffi.Ffi
@@ -20,7 +19,8 @@ import kyo.ffi.Ffi
   * `Buffer[KEvent]` round-trip through `StructLayout` incurs on the poll hot path (a JFR alloc profile pinpointed it). `kevent` takes the
   * changelist and eventlist `Buffer[Byte]`s (the standard register-and-poll pattern) plus a single [[Timespec]] timeout passed by reference.
   *
-  * Header-gated on `sys/event.h`: on a non-macOS/BSD build host the generator emits stubs.
+  * Every method resolves to a `kyo_kqueue_*` symbol in kyo-net's own `kyo_kqueue.c` shim, compiled where the binary links, so the target
+  * platform decides rather than the host that published kyo. Off macOS/BSD the shim reports `ENOSYS`.
   */
 private[net] trait KqueueBindings extends Ffi:
 
@@ -46,9 +46,10 @@ private[net] trait KqueueBindings extends Ffi:
     /** Non-blocking synchronous companion of [[kevent]] for interest REGISTRATION only. A register-only `kevent` (a one-element changelist
       * with a zero `timeout`) never blocks: it applies the change and returns immediately. This overload omits `@Ffi.blocking`, so it returns
       * the rc inline (no `Fiber.Unsafe`) and an interest change is a single non-blocking syscall, not a carrier-parking blocking call that the
-      * serial change worker would drain one await at a time (which collapses registration throughput under load). Bound to the same libc
-      * `kevent` symbol via the `symbols` remap. MUST be called only with `timeout == 0`: a non-zero timeout would block, and on JS would freeze
-      * the event loop. The polling path (a non-zero timeout that genuinely waits for events) uses the `@Ffi.blocking` [[kevent]].
+      * serial change worker would drain one await at a time (which collapses registration throughput under load). Bound to the same
+      * `kyo_kqueue_kevent` symbol as [[kevent]] via the `symbols` remap. MUST be called only with `timeout == 0`: a non-zero timeout would
+      * block, and on JS would freeze the event loop. The polling path (a non-zero timeout that genuinely waits for events) uses the
+      * `@Ffi.blocking` [[kevent]].
       */
     def keventNow(
         kq: Int,
@@ -66,8 +67,14 @@ private[net] trait KqueueBindings extends Ffi:
 end KqueueBindings
 
 private[net] object KqueueBindings extends Ffi.Config(
-        library = "c",
-        headers = Chunk("sys/event.h"),
-        // keventNow is the non-blocking synchronous companion of kevent (register-only, timeout 0); it binds the same libc `kevent` symbol.
-        symbols = Map(("keventNow", "kevent"))
+        library = "kyonet_posix_uring",
+        // No `headers`: the probe runs on the build host and would bake its platform into the artifact.
+        symbols = Map(
+            "kqueue"    -> "kyo_kqueue_kqueue",
+            "kevent"    -> "kyo_kqueue_kevent",
+            "keventNow" -> "kyo_kqueue_kevent",
+            "close"     -> "kyo_kqueue_close"
+        ),
+        // The shim is compiled into the Native binary, so there is no shared library to `-l`.
+        nativeBundled = true
     )
