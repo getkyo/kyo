@@ -241,6 +241,8 @@ val a2: Actor[Nothing, Int, Unit] < (Async & Scope) =
     Actor.run(50)(Actor.receiveMax[Int](100)(_ => ()))
 ```
 
+The explicit form also takes an optional `deadLetters` subject for the messages an actor leaves unprocessed (see Closing an actor).
+
 Both overloads return an `Actor` value scoped to the surrounding `Scope.run`. The `Scope` requirement is how parent-child cleanup works (see Supervision and lifecycle).
 
 > **Note:** The mailbox is created with `Access.MultiProducerSingleConsumer`. Many senders can publish concurrently; only one fiber may consume, which the actor itself guarantees. Don't share the underlying channel between two actor instances.
@@ -639,6 +641,28 @@ val drain: Maybe[Seq[Int]] < (Async & Scope & Abort[Closed]) =
 ```
 
 > **Caution:** `close` does NOT interrupt the message currently being processed. The actor finishes its current message, then completes. If you need to abort in-flight work, `close` is not the right tool; cancel the actor's `fiber` instead.
+
+`close` is only one way for an actor to end. When it fails, panics, is interrupted, finishes early, or its `Scope` closes, nobody is holding the leftovers. Pass a `deadLetters` subject to receive them in every case:
+
+```scala
+import kyo.*
+
+val undelivered: (Maybe[Seq[Int]], Chunk[Int]) < (Async & Scope & Abort[Closed]) =
+    for
+        leftovers <- Queue.Unbounded.init[Int]()
+        actor     <- Actor.run(capacity = 10, deadLetters = Actor.Subject.init(leftovers)) {
+            Actor.receiveAll[Int](_ => Async.sleep(50.millis))
+        }
+        _        <- actor.send(1)
+        _        <- actor.send(2)
+        returned <- actor.close
+        routed   <- leftovers.drain
+    yield (returned, routed)
+```
+
+Any `Subject` works as the destination, including another actor's. `close` still returns the messages as well. The message being processed when the actor ends is not routed, and neither is a send that arrives after the mailbox closed: that one fails its sender with `Closed`. The default, `Subject.noop`, routes nothing.
+
+> **Caution:** Dead letters are offered with `trySend`, so a full or closed destination misses them. Give the destination room for a whole mailbox.
 
 ### Supervision is handler composition, not a strategy API
 

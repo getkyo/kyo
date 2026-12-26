@@ -1178,4 +1178,184 @@ class ActorTest extends kyo.test.Test[Any]:
         }
     }
 
+    "dead letters" - {
+
+        // An actor busy with message 1 while 2 and 3 are queued behind it. `ending` runs in place of the rest of message 1, once both are
+        // queued, so it decides how the actor ends with a known backlog.
+        def startWithBacklog(deadLetters: Subject[Int])(
+            ending: => Unit < (Async & Abort[String])
+        ): Actor[String, Int, Unit] < (Scope & Async & Abort[Closed]) =
+            for
+                busy   <- Latch.init(1)
+                queued <- Latch.init(1)
+                actor  <- Actor.run(capacity = 10, deadLetters = deadLetters) {
+                    Actor.receiveMax[Int](1)(_ => busy.release.andThen(queued.await).andThen(ending))
+                }
+                _ <- actor.send(1)
+                _ <- busy.await
+                _ <- actor.send(2)
+                _ <- actor.send(3)
+                _ <- queued.release
+            yield actor
+
+        "close routes the backlog and still returns it" in {
+            for
+                sink     <- Channel.init[Int](10)
+                actor    <- startWithBacklog(Subject.init(sink))(Async.never)
+                returned <- actor.close
+                routed   <- sink.drain
+            yield
+                assert(returned == Maybe(Seq(2, 3)))
+                assert(routed == Chunk(2, 3))
+        }
+
+        "closeDiscard routes the backlog" in {
+            for
+                sink   <- Channel.init[Int](10)
+                actor  <- startWithBacklog(Subject.init(sink))(Async.never)
+                _      <- actor.closeDiscard
+                first  <- sink.take
+                second <- sink.take
+            yield assert((first, second) == (2, 3))
+        }
+
+        "a failure of the behavior routes the backlog" in {
+            for
+                sink   <- Channel.init[Int](10)
+                actor  <- startWithBacklog(Subject.init(sink))(Abort.fail("boom"))
+                result <- Abort.run[Closed | String](actor.await)
+                routed <- sink.drain
+            yield
+                assert(result == Result.fail("boom"))
+                assert(routed == Chunk(2, 3))
+        }
+
+        "a panic routes the backlog" in {
+            val boom = new RuntimeException("boom")
+            for
+                sink   <- Channel.init[Int](10)
+                actor  <- startWithBacklog(Subject.init(sink))(Abort.panic(boom))
+                result <- Abort.run[Closed | String](actor.await)
+                routed <- sink.drain
+            yield
+                assert(result == Result.panic(boom))
+                assert(routed == Chunk(2, 3))
+            end for
+        }
+
+        "a behavior that completes early routes the backlog" in {
+            for
+                sink   <- Channel.init[Int](10)
+                actor  <- startWithBacklog(Subject.init(sink))(())
+                _      <- actor.await
+                routed <- sink.drain
+            yield assert(routed == Chunk(2, 3))
+        }
+
+        "an interrupt routes the backlog" in {
+            for
+                sink   <- Channel.init[Int](10)
+                actor  <- startWithBacklog(Subject.init(sink))(Async.never)
+                _      <- actor.fiber.interrupt
+                first  <- sink.take
+                second <- sink.take
+            yield assert((first, second) == (2, 3))
+        }
+
+        "the end of the enclosing scope routes the backlog before the scope returns" in {
+            for
+                sink   <- Channel.init[Int](10)
+                _      <- Scope.run(startWithBacklog(Subject.init(sink))(Async.never))
+                routed <- sink.drain
+            yield assert(routed == Chunk(2, 3))
+        }
+
+        "the backlog is routed when the scope closes its resources in parallel" in {
+            for
+                sink   <- Channel.init[Int](10)
+                _      <- Scope.run(4)(startWithBacklog(Subject.init(sink))(Async.never))
+                routed <- sink.drain
+            yield assert(routed == Chunk(2, 3))
+        }
+
+        "a second close does not route the backlog again" in {
+            for
+                sink   <- Channel.init[Int](10)
+                routed <- Scope.run {
+                    for
+                        actor  <- startWithBacklog(Subject.init(sink))(Async.never)
+                        _      <- actor.close
+                        second <- actor.close
+                        routed <- sink.drain
+                    yield (second, routed)
+                }
+                afterScope <- sink.drain
+            yield
+                assert(routed == (Absent, Chunk(2, 3)))
+                assert(afterScope == Chunk.empty)
+        }
+
+        "a send after close fails with Closed and is not routed" in {
+            for
+                sink   <- Channel.init[Int](10)
+                actor  <- startWithBacklog(Subject.init(sink))(Async.never)
+                _      <- actor.close
+                result <- Abort.run[Closed](actor.send(4))
+                routed <- sink.drain
+            yield
+                assert(result.isFailure)
+                assert(routed == Chunk(2, 3))
+        }
+
+        "a full destination misses the messages it has no room for" in {
+            for
+                sink     <- Channel.init[Int](1)
+                actor    <- startWithBacklog(Subject.init(sink))(Async.never)
+                returned <- actor.close
+                routed   <- sink.drain
+            yield
+                assert(returned == Maybe(Seq(2, 3)))
+                assert(routed == Chunk(2))
+        }
+
+        "a closed destination does not affect the close" in {
+            for
+                sink     <- Channel.init[Int](10)
+                actor    <- startWithBacklog(Subject.init(sink))(Async.never)
+                _        <- sink.close
+                returned <- actor.close
+            yield assert(returned == Maybe(Seq(2, 3)))
+        }
+
+        "a destination that panics on one message still receives the next" in {
+            for
+                sink <- Channel.init[Int](10)
+                deadLetters = Subject.init(sink).contramap[Int](v => if v == 2 then throw new RuntimeException("boom") else v)
+                actor    <- startWithBacklog(deadLetters)(Async.never)
+                returned <- actor.close
+                routed   <- sink.drain
+            yield
+                assert(returned == Maybe(Seq(2, 3)))
+                assert(routed == Chunk(3))
+        }
+
+        "another actor can be the destination" in {
+            for
+                received <- Channel.init[Int](10)
+                monitor  <- Actor.run(Actor.receiveMax[Int](2)(received.put(_)))
+                actor    <- startWithBacklog(monitor.subject)(Async.never)
+                _        <- actor.close
+                _        <- monitor.await
+                routed   <- received.drain
+            yield assert(routed == Chunk(2, 3))
+        }
+
+        "without a destination close returns the backlog" in {
+            for
+                actor    <- startWithBacklog(Subject.noop)(Async.never)
+                returned <- actor.close
+            yield assert(returned == Maybe(Seq(2, 3)))
+        }
+    }
+
 end ActorTest

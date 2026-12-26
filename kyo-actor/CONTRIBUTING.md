@@ -179,6 +179,18 @@ Model expected per-request errors in `Resp` (for example `Result[E, Resp]`). A h
 
 ---
 
+## Dead letters
+
+`Actor.run(capacity, deadLetters)` routes the messages left in the mailbox to `deadLetters` when the actor ends. Four paths can close the mailbox: `Actor.close`, `Actor.closeDiscard`, the consumer fiber's `Sync.ensure`, and the enclosing `Scope`. `Channel.close` hands the backlog to exactly one of them, so all four go through `Actor.Mailbox`, and whichever wins routes the backlog once.
+
+### Invariants a contributor must preserve
+
+- Never close the mailbox channel directly, and never create it with `Channel.init`: that registers a finalizer of its own, which drops the backlog when it wins.
+- Route with `trySend`, never `send`. The consumer fiber's finalizer is `Sync`, and a destination that is full must not hold up a shutdown.
+- With `Subject.noop` (the default), each `Mailbox` operation is the channel's own.
+
+---
+
 ## Publish/subscribe
 
 ### Hub bridge: pull-based (`Subject.init(hub)` + `Actor.subscribe`)
@@ -258,6 +270,8 @@ Tests run on JVM, Scala.js, and Scala Native from the shared test tree. Never mo
 - `AtomicBoolean.Unsafe.init(false)` at construction.
 - In `terminate`: `terminated.set(true)`, then `completeDiscard(...)` on each swept reply.
 - In `awaitReply` (the `register` step): `terminated.get()` to detect the add-after-termination race, then `completeDiscard(...)` to self-fail when it fires.
+
+`Mailbox.closeAndRoute` is the other site: it closes the channel and registers the routing of its backlog in one step, so an interrupt cannot separate them.
 
 Each is marked with a `// Unsafe:` comment explaining which safe-tier contract it bridges. Every new unsafe site in this module must follow the same convention.
 
