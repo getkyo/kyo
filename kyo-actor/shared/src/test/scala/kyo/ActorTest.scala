@@ -1262,6 +1262,40 @@ class ActorTest extends kyo.test.Test[Any]:
             yield assert((first, second) == (2, 3))
         }
 
+        "an interrupt before the consumer starts routes the backlog and closes the mailbox" in {
+            // Repeated because the interrupt races the start of the consumer. The behavior never receives, so the message is still queued
+            // whichever one wins.
+            Kyo.foreach(1 to 100) { _ =>
+                for
+                    sink  <- Channel.init[Int](10)
+                    actor <- Actor.run(capacity = 10, deadLetters = Subject.init(sink)) {
+                        Async.never.andThen(Actor.receiveAll[Int](_ => ()))
+                    }
+                    _      <- actor.send(1)
+                    _      <- actor.fiber.interruptAwait
+                    late   <- Abort.run[Closed](actor.trySend(2))
+                    routed <- sink.drain
+                yield (late.isFailure, routed)
+            }.map(results => assert(results.forall(_ == (true, Chunk(1)))))
+        }
+
+        "a destination sees the locals bound where the actor was created" in {
+            val local = Local.init("default")
+            for
+                seen <- Channel.init[String](10)
+                deadLetters = Subject.init[Int](
+                    send = _ => local.use(seen.put),
+                    trySend = _ => local.use(seen.offer)
+                )
+                // One close runs in the scope's release, the other in a caller that sees another value.
+                _      <- local.let("creation")(Scope.run(startWithBacklog(deadLetters)(Async.never)))
+                actor  <- local.let("creation")(startWithBacklog(deadLetters)(Async.never))
+                _      <- local.let("caller")(actor.close)
+                values <- seen.drain
+            yield assert(values == Chunk.fill(4)("creation"))
+            end for
+        }
+
         "the end of the enclosing scope routes the backlog before the scope returns" in {
             for
                 sink   <- Channel.init[Int](10)
@@ -1348,6 +1382,16 @@ class ActorTest extends kyo.test.Test[Any]:
                 _        <- monitor.await
                 routed   <- received.drain
             yield assert(routed == Chunk(2, 3))
+        }
+
+        "without a destination an interrupt before the consumer starts closes the mailbox" in {
+            Kyo.foreachDiscard(1 to 100) { _ =>
+                for
+                    actor <- Actor.run(10)(Actor.receiveAll[Int](_ => ()))
+                    _     <- actor.fiber.interrupt
+                    _     <- assertEventually(Abort.run[Closed](actor.trySend(1)).map(_.isFailure))
+                yield ()
+            }.andThen(succeed)
         }
 
         "without a destination close returns the backlog" in {

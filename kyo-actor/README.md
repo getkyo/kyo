@@ -241,9 +241,9 @@ val a2: Actor[Nothing, Int, Unit] < (Async & Scope) =
     Actor.run(50)(Actor.receiveMax[Int](100)(_ => ()))
 ```
 
-The explicit form also takes an optional `deadLetters` subject for the messages an actor leaves unprocessed (see Closing an actor).
+A third form, `Actor.run(capacity, deadLetters)`, also takes a subject for the messages an actor leaves unprocessed (see Closing an actor).
 
-Both overloads return an `Actor` value scoped to the surrounding `Scope.run`. The `Scope` requirement is how parent-child cleanup works (see Supervision and lifecycle).
+Every overload returns an `Actor` value scoped to the surrounding `Scope.run`. The `Scope` requirement is how parent-child cleanup works (see Supervision and lifecycle).
 
 > **Note:** The mailbox is created with `Access.MultiProducerSingleConsumer`. Many senders can publish concurrently; only one fiber may consume, which the actor itself guarantees. Don't share the underlying channel between two actor instances.
 
@@ -660,7 +660,7 @@ val undelivered: (Maybe[Seq[Int]], Chunk[Int]) < (Async & Scope & Abort[Closed])
     yield (returned, routed)
 ```
 
-Any `Subject` works as the destination, including another actor's. `close` still returns the messages as well. The message being processed when the actor ends is not routed, and neither is a send that arrives after the mailbox closed: that one fails its sender with `Closed`. The default, `Subject.noop`, routes nothing.
+Any `Subject` works as the destination, including another actor's. `close` still returns the messages as well. The message the actor had already taken from its mailbox is not routed, and neither is a send that arrives after the mailbox closed: that one fails its sender with `Closed`.
 
 > **Caution:** Dead letters are offered with `trySend`, so a full or closed destination misses them. Give the destination room for a whole mailbox.
 
