@@ -3413,6 +3413,28 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
             }
         }
 
+        "a handler that ignores a body already received with its head keeps the connection alive and answers a pipelined GET" in {
+            val refuseRoute = HttpRoute.postRaw("refuse").request(_.bodyStream).response(_.bodyText)
+            val refuse      = refuseRoute.handler(_ => Abort.fail(HttpResponse.Halt(HttpResponse.unauthorized)))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(refuse, hello)
+                    sendRequest(inbound, head("refuse", 5) + "hello" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 401 Unauthorized"), s"observed: $first")
+                        assert(
+                            !first.toLowerCase.contains("connection: close"),
+                            s"nothing remains on the wire, so keep-alive must be preserved, observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
         // The bare channels arm no close watcher, so the handler is not interrupted by the close and observes how its stream ends.
         "a connection closed mid-way through the body fails the handler's stream with HttpConnectionClosedException" in {
             Promise.init[(String, Result[HttpException, Unit]), Any].map { outcome =>
