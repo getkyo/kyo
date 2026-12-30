@@ -810,7 +810,12 @@ final private[kyo] class NodePathUnsafe(raw: String) extends Path.Unsafe:
             if options.replace == Path.Replace.Existing && options.atomicity != Path.Atomicity.Required &&
                 !NodeFs.lstatSync(pathStr).isDirectory()
             then removeEmptyDirectory(toStr)
-            NodeFs.renameSync(pathStr, toStr)
+            try NodeFs.renameSync(pathStr, toStr)
+            catch
+                case e: js.JavaScriptException
+                    if options.replace == Path.Replace.Existing && Set("EPERM", "EACCES").contains(NodeError.codeOf(e)) &&
+                        WindowsOpenReplace.replace(pathStr, toStr) => ()
+            end try
             Result.succeed(())
         catch
             case e: js.JavaScriptException => Result.fail(NodeError.translateMove(safe, to, options.atomicity, e))

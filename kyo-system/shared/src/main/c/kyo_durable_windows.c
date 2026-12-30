@@ -771,4 +771,54 @@ KYO_DURABLE_EXPORT int32_t kyo_durable_close(int64_t handle) {
     return (int32_t)error;
 }
 
+/* FileRenameInfoEx and its flags, which the headers declare only for Windows 10 and later targets. */
+#define KYO_FILE_RENAME_INFO_EX ((FILE_INFO_BY_HANDLE_CLASS)22)
+#define KYO_RENAME_REPLACE_IF_EXISTS 0x1
+#define KYO_RENAME_POSIX_SEMANTICS 0x2
+
+/* MoveFileEx refuses to replace a file while any handle to it is open, even one that shares delete access. A rename with
+   POSIX semantics replaces it, and the open handles keep the previous file. A system or volume without that rename fails
+   here and changes nothing. */
+KYO_DURABLE_EXPORT int32_t kyo_replace_open(const char *source, const char *target) {
+    WCHAR *source_path = NULL, *target_path = NULL;
+    FILE_RENAME_INFO *rename = NULL;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    DWORD flags = KYO_RENAME_REPLACE_IF_EXISTS | KYO_RENAME_POSIX_SEMANTICS;
+    size_t name_bytes, size;
+    DWORD error = kyo_windows_path(source, &source_path);
+    if (error == ERROR_SUCCESS)
+        error = kyo_windows_path(target, &target_path);
+    if (error != ERROR_SUCCESS)
+        goto done;
+    name_bytes = wcslen(target_path) * sizeof(WCHAR);
+    /* The structure already holds one character, which leaves room for the terminator. */
+    size = sizeof(*rename) + name_bytes;
+    rename = (FILE_RENAME_INFO *)calloc(1, size);
+    if (rename == NULL) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
+    }
+    /* The flags share storage with ReplaceIfExists, the first member, which older headers declare alone. */
+    memcpy(rename, &flags, sizeof(flags));
+    rename->FileNameLength = (DWORD)name_bytes;
+    memcpy(rename->FileName, target_path, name_bytes);
+    file = CreateFileW(source_path, DELETE | SYNCHRONIZE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING,
+                       FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        goto done;
+    }
+    if (!SetFileInformationByHandle(file, KYO_FILE_RENAME_INFO_EX, rename, (DWORD)size))
+        error = GetLastError();
+    /* The rename has already decided the outcome, so a failure to close must not report it as undone. */
+    CloseHandle(file);
+done:
+    free(rename);
+    free(target_path);
+    free(source_path);
+    return (int32_t)error;
+}
+
 #endif

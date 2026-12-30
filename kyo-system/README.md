@@ -359,7 +359,7 @@ val tree: Stream[Path, PathRead & Scope & Sync] =
     dir.walk
 ```
 
-`move` and `copy` accept `Path.MoveOptions` and `Path.CopyOptions`. These named policy values make replacement, required atomicity, attribute copying, link following, and parent creation explicit. `remove` returns `true` when the path was deleted and `false` when it was absent. `removeExisting` raises `FileNotFoundException` when the path does not exist. `removeAll` recursively deletes a directory and all its contents:
+`move` and `copy` accept `Path.MoveOptions` and `Path.CopyOptions`. These named policy values make replacement, required atomicity, attribute copying, link following, and parent creation explicit. A replacing move succeeds while the target is open, and a reader that already opened it keeps the previous content. On Windows, a program that opened the target without sharing delete access still blocks the move. `remove` returns `true` when the path was deleted and `false` when it was absent. `removeExisting` raises `FileNotFoundException` when the path does not exist. `removeAll` recursively deletes a directory and all its contents:
 
 ```scala
 import kyo.*

@@ -26,11 +26,11 @@ trait FileSystemWriteTest[S >: Async] extends kyo.test.Test[Any]:
       */
     private def observedWhileReplaced(fileSystem: FileSystem.Write[S], root: Path, target: Path)(
         observe: => String < (S & Async & Abort[FileSystemException])
-    )(using Frame): Chunk[String] < (S & Async & Abort[FileSystemException]) =
+    )(using Frame): Chunk[String] < (S & Async & Scope & Abort[FileSystemException]) =
         val options = Path.MoveOptions(replace = Path.Replace.Existing, atomicity = Path.Atomicity.Required)
         for
             replaced <- AtomicBoolean.init(false)
-            observer <- Fiber.initUnscoped {
+            observer <- Fiber.init {
                 Loop(Chunk.empty[String]) { seen =>
                     replaced.get.map { done =>
                         observe.map(value => if done then Loop.done(seen.append(value)) else Loop.continue(seen.append(value)))
@@ -180,7 +180,7 @@ trait FileSystemWriteTest[S >: Async] extends kyo.test.Test[Any]:
                         fileSystem.write(source, racedContent(round), Path.WriteOptions()).andThen {
                             for
                                 moved  <- AtomicBoolean.init(false)
-                                reader <- Fiber.initUnscoped {
+                                reader <- Fiber.init {
                                     Loop(Chunk.empty[Result[FileReadException, String]]) { seen =>
                                         moved.get.map { done =>
                                             Abort.run[FileReadException](fileSystem.read(target)).map { read =>
