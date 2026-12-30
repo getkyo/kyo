@@ -3193,6 +3193,37 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
         "a malformed chunk is answered 400 with Connection: close, the rest of the body is drained, and the connection is closed" in
             refusedStreamedBody("5\r\nhello\r\nZZ\r\n", "HTTP/1.1 400 Bad Request")
 
+        "a decode failure on a chunked streaming route announces Connection: close, drains, and closes" in {
+            val pagedRoute  = HttpRoute.postRaw("paged").request(_.query[Int]("page").bodyStream).response(_.bodyText)
+            val paged       = pagedRoute.handler(_ => HttpResponse.ok("paged"))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(paged, hello)
+                    sendRequest(inbound, "POST /paged?page=abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"400 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "0\r\n\r\nGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread chunked body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when the chunked body was not decoded")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         "a chunk size line over the control-plane limit is answered 413 with Connection: close, drained, and closed" in
             refusedStreamedBody("F" * (defaultConfig.maxContentLength.toBytes.toInt + 1), "HTTP/1.1 413 Payload Too Large")
 
@@ -3429,6 +3460,93 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                         collectResponse(outbound).map { second =>
                             assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
                             assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a decode failure while part of the body is still on the wire announces Connection: close, drains, and closes" in {
+            val pagedRoute  = HttpRoute.postRaw("paged").request(_.query[Int]("page").bodyStream).response(_.bodyText)
+            val paged       = pagedRoute.handler(_ => HttpResponse.ok("paged"))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(paged, hello)
+                    sendRequest(inbound, "POST /paged?page=abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"400 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when the body was still owed")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "a decode failure when the body already arrived with its head omits Connection: close and keeps the connection alive" in {
+            val pagedRoute = HttpRoute.postRaw("paged").request(_.query[Int]("page").bodyStream).response(_.bodyText)
+            val paged      = pagedRoute.handler(_ => HttpResponse.ok("paged"))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(paged, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /paged?page=abc HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloGET /hello HTTP/1.1\r\nHost: h\r\n\r\n"
+                    )
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(
+                            !first.toLowerCase.contains("connection: close"),
+                            s"keep-alive must be preserved when no body remains on the wire, observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a decode panic while part of the body is still on the wire announces Connection: close, drains, and closes" in {
+            val boomRoute   = HttpRoute.postRaw("boom").request(_.bodyStream).response(_.bodyText)
+            val boom        = boomRoute.handler(_ => throw new RuntimeException("handler boom"))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(boom, hello)
+                    sendRequest(inbound, "POST /boom?q=x HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 500 Internal Server Error"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"500 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when the body was still owed")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
                         }
                     }
                 }

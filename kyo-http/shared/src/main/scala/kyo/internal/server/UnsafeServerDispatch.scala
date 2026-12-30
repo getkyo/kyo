@@ -781,6 +781,11 @@ private[kyo] object UnsafeServerDispatch:
             fault: AtomicRef[Maybe[Throwable]],
             bodyOwed: Boolean < Sync
         ): Unit < Async =
+            // Unsafe: marks the connection for closure on the handler's fiber before the answer's head reads the mark, so a peer is
+            // told when unread body bytes remain on the wire (RFC 9112 section 9.6).
+            def markIfBodyOwed: Unit < Sync =
+                bodyOwed.map(owed => if owed then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit)
+
             current.serveStreaming(
                 currentCaptures,
                 queryParam,
@@ -822,15 +827,15 @@ private[kyo] object UnsafeServerDispatch:
                                 // Unsafe: marks the connection for closure before answering an unexpected body-stream failure.
                                 Sync.Unsafe.defer(streamCtx.requestConnectionClose()).andThen(writeDecodeError(streamCtx, other))
                             case Result.Panic(t) =>
-                                Log.error("UnsafeServerDispatch: panic reading body", t).andThen(
+                                Log.error("UnsafeServerDispatch: panic reading body", t).andThen(markIfBodyOwed).andThen(
                                     Sync.Unsafe.defer(writeInternalError(streamCtx))
                                 )
                         }
                     end if
                 case Result.Failure(error) =>
-                    writeDecodeError(streamCtx, error)
+                    markIfBodyOwed.andThen(writeDecodeError(streamCtx, error))
                 case Result.Panic(e) =>
-                    Log.error("UnsafeServerDispatch: serve decode panic", e).andThen(
+                    Log.error("UnsafeServerDispatch: serve decode panic", e).andThen(markIfBodyOwed).andThen(
                         Sync.Unsafe.defer(writeInternalError(streamCtx))
                     )
                 case Result.Success(handlerComputation) =>
@@ -839,11 +844,7 @@ private[kyo] object UnsafeServerDispatch:
                     // would send its next request on a connection about to close. The mark is made once the handler settles,
                     // before its answer is encoded. A streamed answer that reads the body itself is therefore announced as the
                     // connection's last as well, which costs the connection's reuse and nothing else.
-                    // Unsafe: marks the connection for closure on the handler's fiber, before the answer's head reads the mark.
-                    val announced =
-                        Sync.ensure(bodyOwed.map(owed => if owed then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit))(
-                            handlerComputation
-                        )
+                    val announced = Sync.ensure(markIfBodyOwed)(handlerComputation)
                     dispatchHandler(announced, current, streamCtx, isHead, config, clock, Present(fault))
             end match
         end serveStreamed
