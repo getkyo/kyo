@@ -1384,14 +1384,20 @@ class ActorTest extends kyo.test.Test[Any]:
             yield assert(routed == Chunk(2, 3))
         }
 
-        "without a destination an interrupt before the consumer starts closes the mailbox" in {
-            Kyo.foreachDiscard(1 to 100) { _ =>
+        "without a destination an interrupt before the consumer starts closes the mailbox before the fiber completes" in {
+            // Repeated because the interrupt races the start of the consumer. The send runs inside a completion callback, the earliest point
+            // at which a caller can see that the actor has ended.
+            Kyo.foreach(1 to 100) { _ =>
                 for
+                    late  <- Channel.init[Boolean](1)
                     actor <- Actor.run(10)(Actor.receiveAll[Int](_ => ()))
-                    _     <- actor.fiber.interrupt
-                    _     <- assertEventually(Abort.run[Closed](actor.trySend(1)).map(_.isFailure))
-                yield ()
-            }.andThen(succeed)
+                    _     <- actor.fiber.onComplete { _ =>
+                        Abort.run[Closed](actor.trySend(1).map(_ => false)).map(r => Abort.run(late.offer(r.isFailure)))
+                    }
+                    _      <- actor.fiber.interruptAwait
+                    failed <- late.take
+                yield failed
+            }.map(results => assert(results.forall(identity)))
         }
 
         "without a destination close returns the backlog" in {

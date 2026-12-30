@@ -915,22 +915,15 @@ object Actor:
                     Sync.ensure(closeMailbox), // Close the mailbox when the behavior ends, ahead of the resources it used
                     Env.run(_subject),         // Provide the actor's Subject to the environment so it can be accessed via Actor.self
                     Scope.run,                 // Close used resources
-                    // Outermost, so a fiber interrupted before `Scope.run` reaches the behavior still routes its backlog, and does so before
+                    // Outermost, so a fiber interrupted before `Scope.run` reaches the behavior still closes its mailbox, and does so before
                     // it completes
-                    consumer => routing.fold(consumer)(mailbox => Sync.ensure(mailbox.closeDiscard)(consumer)),
+                    Sync.ensure(closeMailbox),
                     Fiber.init // Start the actor's processing loop in an async context
                 )
             _ <-
-                // Single termination hook (installed once, not per ask): sweep the pending registry so every outstanding ask completes
-                // when the actor's consumer fiber ends. A plain mailbox is closed here too, for a fiber interrupted before it reached the
-                // finalizer above; one with a destination is already closed by then.
-                _consumer.onComplete { _ =>
-                    // Unsafe: one step for the close and the sweep, so the end of a plain actor evaluates no more suspensions than before.
-                    Sync.Unsafe.defer {
-                        if routing.isEmpty && !mailbox.unsafe.closed() then discard(mailbox.unsafe.close())
-                        pending.terminate
-                    }
-                }
+                // Single termination hook (installed once, not per ask): sweep the pending registry so every
+                // outstanding ask completes when the actor's consumer fiber ends.
+                _consumer.onComplete(_ => Sync.Unsafe.defer(pending.terminate))
         yield new Actor[E, A, B](_subject, _consumer, pending):
             def close(using Frame)        = routing.fold(mailbox.close)(_.close)
             def closeDiscard(using Frame) = closeMailbox
