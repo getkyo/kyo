@@ -3613,6 +3613,198 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
         }
     }
 
+    "mixed streaming and buffered routes on the same path node" - {
+        import HttpPath./
+
+        val streamingHeight = HttpRoute
+            .postRaw("block" / HttpPath.Capture[Int]("height"))
+            .request(_.bodyStream)
+            .response(_.bodyText)
+            .handler { req =>
+                req.fields.body.run.map(spans => HttpResponse.ok(s"height:${req.fields.height}:${spans.map(_.size).sum}"))
+            }
+
+        val bufferedHash = HttpRoute
+            .postRaw("block" / HttpPath.Capture[String]("hash"))
+            .request(_.bodyText)
+            .response(_.bodyText)
+            .handler(req => HttpResponse.ok(s"hash:${req.fields.hash}:${req.fields.body}"))
+
+        val hello = HttpHandler.getText("hello")(_ => "world")
+
+        def serveWith(config: HttpServerConfig, clock: Clock)(handlers: HttpHandler[?, ?, ?]*)
+            : (Channel.Unsafe[Span[Byte]], Channel.Unsafe[Span[Byte]], CloseProbe) =
+            val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+            val outbound = Channel.Unsafe.init[Span[Byte]](16)
+            val probe    = CloseProbe(inbound)
+            UnsafeServerDispatch.serve(routerOf(handlers, Absent), inbound, outbound, config, closeConnection = probe.hook, clock = clock)
+            (inbound, outbound, probe)
+        end serveWith
+
+        "Content-Length request advancing from a streaming candidate to a buffered candidate returns 200 and preserves keep-alive" in {
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(
+                            first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhash:abc:helloworld"),
+                            s"observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "Content-Length request over maxContentLength advancing from streaming to buffered returns 413 with Connection: close" in {
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            val config      = defaultConfig.maxContentLength(5.bytes).idleTimeout(idleTimeout).lingeringTimeout(lingering)
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) = serveWith(config, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 413 Payload Too Large"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"413 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body tail must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must be closed after 413")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "Content-Length request over maxContentLength matching the streaming candidate still succeeds" in {
+            val body   = "0123456789" * 3
+            val config = defaultConfig.maxContentLength(10.bytes)
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(config, clock)(streamingHeight, bufferedHash)
+                    sendRequest(inbound, s"POST /block/42 HTTP/1.1\r\nHost: h\r\nContent-Length: ${body.length}\r\n\r\n$body")
+                    collectResponse(outbound).map { response =>
+                        assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("\r\n\r\nheight:42:30"), s"observed: $response")
+                    }
+                }
+            }
+        }
+
+        "chunked request advancing from a streaming candidate to a buffered candidate returns 200 and preserves keep-alive" in {
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /block/abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n" +
+                            "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n"
+                    )
+                    collectResponse(outbound).map { first =>
+                        assert(
+                            first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhash:abc:helloworld"),
+                            s"observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "chunked request over maxContentLength advancing from streaming to buffered returns 413 with Connection: close" in {
+            val idleTimeout = 200.millis
+            val config      = defaultConfig.maxContentLength(5.bytes).idleTimeout(idleTimeout)
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) = serveWith(config, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /block/abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"
+                    )
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 413 Payload Too Large"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"413 must announce Connection: close, observed: $first")
+                        tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                            probe.closed.map(closed => assert(closed, "the connection must be closed after chunked 413"))
+                        }
+                    }
+                }
+            }
+        }
+
+        "malformed chunked request advancing from streaming to buffered returns 400 with Connection: close" in {
+            val idleTimeout = 200.millis
+            val config      = defaultConfig.idleTimeout(idleTimeout)
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) = serveWith(config, clock)(streamingHeight, bufferedHash)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nZZ\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"400 must announce Connection: close, observed: $first")
+                        tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                            probe.closed.map(closed => assert(closed, "the connection must be closed after malformed chunked body"))
+                        }
+                    }
+                }
+            }
+        }
+
+        "buffered candidate advancing to a streaming candidate delivers a single-pass body stream" in {
+            val bufferedHeight = HttpRoute
+                .postRaw("block" / HttpPath.Capture[Int]("height"))
+                .request(_.bodyText)
+                .response(_.bodyText)
+                .handler(req => HttpResponse.ok(s"height:${req.fields.height}:${req.fields.body}"))
+            val streamingHash = HttpRoute
+                .postRaw("block" / HttpPath.Capture[String]("hash"))
+                .request(_.bodyStream)
+                .response(_.bodyText)
+                .handler { req =>
+                    def readText =
+                        req.fields.body.run.map(spans => spans.map(s => new String(s.toArray, StandardCharsets.US_ASCII)).mkString)
+                    for
+                        first  <- readText
+                        second <- readText
+                    yield HttpResponse.ok(s"hash:${req.fields.hash}:$first|$second")
+                    end for
+                }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(bufferedHeight, streamingHash, hello)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhelloworld")
+                    sendRequest(inbound, "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(
+                            first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhash:abc:helloworld|"),
+                            s"observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // A request the dispatch answers with no handler (a missing route, a wrong method) is answered inside the parser's callback, and the
     // parser is restarted from there. Each pipelined request must cost a bounded stack, and the answers must wait for the peer to read
     // them instead of queuing without bound behind a full outbound channel.

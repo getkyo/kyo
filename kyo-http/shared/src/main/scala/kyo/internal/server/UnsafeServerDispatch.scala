@@ -714,9 +714,66 @@ private[kyo] object UnsafeServerDispatch:
         // re-parsing via string interpolation to avoid unnecessary allocation.
         val queryParam = buildQueryParam(request, path)
 
+        // Decode + invoke via HttpHandler.serve* with types resolved through endpoint, no casts.
+        //
+        // When several routes are registered on the same node and method (`/block/{height}` and `/block/{hash}` differ only in what
+        // their captures accept), a path that fails to decode is not an error yet: it means this candidate did not match. Follow the
+        // chain and try the next. The loop runs at most once per registered alternative and only on a request that would otherwise be
+        // rejected; the single-route case exits on the first iteration having done one extra array read.
+        def serveCandidate(
+            current: HttpHandler[?, ?, ?],
+            currentCaptures: Dict[String, String],
+            bodyBytes: Span[Byte]
+        ): Unit < Async =
+            def handle[Out2, E2](
+                ep: HttpHandler[?, Out2, E2],
+                serveResult: Result[HttpException, HttpResponse[Out2] < (Async & Abort[E2 | HttpResponse.Halt])]
+            ): Unit < Async =
+                serveResult match
+                    case Result.Failure(error) =>
+                        // Only a path decode failure can mean "wrong candidate". A bad query param, header or body is a genuine client
+                        // error on a route that did match, and must not silently fall through to another.
+                        val pathMismatch = error match
+                            case _: HttpPathDecodeException => true
+                            case _                          => false
+                        if pathMismatch && router.advanceToNextCandidate(lookup) then
+                            val next = router.endpoint(lookup)
+                            serveCandidate(next, buildCaptures(request, lookup, router.captureNames(lookup)), bodyBytes)
+                        else writeDecodeError(streamCtx, error)
+                        end if
+                    case Result.Panic(e) =>
+                        Log.error("UnsafeServerDispatch: serve decode panic", e).andThen(
+                            Sync.Unsafe.defer(writeInternalError(streamCtx))
+                        )
+                    case Result.Success(handlerComputation) =>
+                        dispatchHandler(handlerComputation, ep, streamCtx, isHead, config, clock)
+                end match
+            end handle
+
+            if lookup.isStreamingRequest then
+                singlePassStream(bodyBytes).map { bodyStream =>
+                    handle(
+                        current,
+                        current.serveStreaming(
+                            currentCaptures,
+                            queryParam,
+                            headers,
+                            bodyStream,
+                            readBufferCapacity(config.maxMultipartPartSize),
+                            path,
+                            method
+                        )
+                    )
+                }
+            else
+                handle(current, current.serveBuffered(currentCaptures, queryParam, headers, bodyBytes, path, method))
+            end if
+        end serveCandidate
+
         // Serves a request whose body is streamed as it arrives. The handler is decoded first, which reads no body byte: a path that
-        // fails to decode moves to the next registered candidate, as for a buffered body. `fault` is why the body ended early, and
-        // `bodyOwed` whether part of it is still on the connection.
+        // fails to decode moves to the next registered candidate, as for a buffered body. If that candidate is buffered, the body is
+        // read from `bodyStream` up to `maxContentLength` and dispatch continues through `serveCandidate`. `fault` is why the body
+        // ended early, and `bodyOwed` whether part of it is still on the connection.
         @tailrec def serveStreamed(
             current: HttpHandler[?, ?, ?],
             currentCaptures: Dict[String, String],
@@ -734,13 +791,42 @@ private[kyo] object UnsafeServerDispatch:
                 method
             ) match
                 case Result.Failure(_: HttpPathDecodeException) if router.advanceToNextCandidate(lookup) =>
-                    serveStreamed(
-                        router.endpoint(lookup),
-                        buildCaptures(request, lookup, router.captureNames(lookup)),
-                        bodyStream,
-                        fault,
-                        bodyOwed
-                    )
+                    val next         = router.endpoint(lookup)
+                    val nextCaptures = buildCaptures(request, lookup, router.captureNames(lookup))
+                    if lookup.isStreamingRequest then
+                        serveStreamed(next, nextCaptures, bodyStream, fault, bodyOwed)
+                    else
+                        Abort.run[HttpException](
+                            bufferStreamBody(
+                                bodyStream,
+                                if request.isChunked then 0 else request.contentLength,
+                                readBufferCapacity(config.maxContentLength)
+                            )
+                        ).map {
+                            case Result.Success(bodyBytes) =>
+                                serveCandidate(next, nextCaptures, bodyBytes)
+                            case Result.Failure(_: HttpPayloadTooLargeException) =>
+                                // Unsafe: marks the connection for closure and writes 413 because any unread body tail cannot be left
+                                // on a reused connection (RFC 9112 section 9.3).
+                                Sync.Unsafe.defer {
+                                    streamCtx.requestConnectionClose()
+                                    writePayloadTooLarge(streamCtx)
+                                }
+                            case Result.Failure(malformed: HttpMalformedBodyException) =>
+                                // Unsafe: marks the connection for closure before 400 because the chunk boundary is undeterminable.
+                                Sync.Unsafe.defer(streamCtx.requestConnectionClose()).andThen(writeDecodeError(streamCtx, malformed))
+                            case Result.Failure(_: HttpConnectionClosedException) =>
+                                // Connection closed before full body arrived; peer is gone, nothing to respond to.
+                                Log.error("UnsafeServerDispatch: inbound channel closed before body was fully read")
+                            case Result.Failure(other) =>
+                                // Unsafe: marks the connection for closure before answering an unexpected body-stream failure.
+                                Sync.Unsafe.defer(streamCtx.requestConnectionClose()).andThen(writeDecodeError(streamCtx, other))
+                            case Result.Panic(t) =>
+                                Log.error("UnsafeServerDispatch: panic reading body", t).andThen(
+                                    Sync.Unsafe.defer(writeInternalError(streamCtx))
+                                )
+                        }
+                    end if
                 case Result.Failure(error) =>
                     writeDecodeError(streamCtx, error)
                 case Result.Panic(e) =>
@@ -900,62 +986,7 @@ private[kyo] object UnsafeServerDispatch:
                         Sync.Unsafe.defer(writeInternalError(streamCtx))
                     )
                 case Result.Success(bodyBytes) =>
-
-                    // Decode + invoke via HttpHandler.serve* -- types resolved through endpoint, no casts.
-                    //
-                    // When several routes are registered on the same node and method
-                    // — `/block/{height}` and `/block/{hash}` differ only in what
-                    // their captures accept — a path that fails to decode is not an
-                    // error yet: it means this candidate did not match. Follow the
-                    // chain and try the next. The loop runs at most once per
-                    // registered alternative and only on a request that would
-                    // otherwise be rejected; the single-route case exits on the
-                    // first iteration having done one extra array read.
-                    @tailrec def serveCandidate(
-                        current: HttpHandler[?, ?, ?],
-                        currentCaptures: Dict[String, String]
-                    ): Unit < Async =
-                        val serveResult =
-                            if lookup.isStreamingRequest then
-                                val bodyStream =
-                                    if bodyBytes.isEmpty then Stream.empty[Span[Byte]]
-                                    else Stream.init(Seq(bodyBytes))
-                                current.serveStreaming(
-                                    currentCaptures,
-                                    queryParam,
-                                    headers,
-                                    bodyStream,
-                                    readBufferCapacity(config.maxMultipartPartSize),
-                                    path,
-                                    method
-                                )
-                            else
-                                current.serveBuffered(currentCaptures, queryParam, headers, bodyBytes, path, method)
-
-                        serveResult match
-                            case Result.Failure(error) =>
-                                // Only a path decode failure can mean "wrong
-                                // candidate". A bad query param, header or body is
-                                // a genuine client error on a route that did match,
-                                // and must not silently fall through to another.
-                                val pathMismatch = error match
-                                    case _: HttpPathDecodeException => true
-                                    case _                          => false
-                                if pathMismatch && router.advanceToNextCandidate(lookup) then
-                                    val next = router.endpoint(lookup)
-                                    serveCandidate(next, buildCaptures(request, lookup, router.captureNames(lookup)))
-                                else writeDecodeError(streamCtx, error)
-                                end if
-                            case Result.Panic(e) =>
-                                Log.error("UnsafeServerDispatch: serve decode panic", e).andThen(
-                                    Sync.Unsafe.defer(writeInternalError(streamCtx))
-                                )
-                            case Result.Success(handlerComputation) =>
-                                dispatchHandler(handlerComputation, current, streamCtx, isHead, config, clock)
-                        end match
-                    end serveCandidate
-
-                    serveCandidate(endpoint, captures)
+                    serveCandidate(endpoint, captures, bodyBytes)
             }
         end if
     end serveRequest
@@ -1090,6 +1121,47 @@ private[kyo] object UnsafeServerDispatch:
                 }
         }
     end dispatchHandler
+
+    /** Wraps an already-buffered body in a single-pass stream so a buffered candidate advancing to a streaming candidate keeps the same
+      * once-only read semantics as a live connection stream.
+      */
+    private def singlePassStream(bytes: Span[Byte])(using Frame): Stream[Span[Byte], Async & Abort[HttpException]] < Sync =
+        if bytes.isEmpty then Stream.empty[Span[Byte]]
+        else
+            AtomicRef.init(bytes).map { remaining =>
+                Stream[Span[Byte], Async & Abort[HttpException]] {
+                    remaining.getAndSet(Span.empty).map { span =>
+                        if span.isEmpty then Kyo.unit else Emit.value(Chunk(span))
+                    }
+                }
+            }
+
+    /** Buffers a streamed request body up to `maxBytes` when a streaming candidate did not match the request path and the next candidate
+      * expects a buffered body. Fails with `HttpPayloadTooLargeException` once the body exceeds `maxBytes` so an over-limit body is not
+      * held in memory, and preserves any framing or truncation fault from `bodyStream`.
+      */
+    private def bufferStreamBody(
+        bodyStream: Stream[Span[Byte], Async & Abort[HttpException]],
+        declaredLength: Int,
+        maxBytes: Int
+    )(using Frame): Span[Byte] < (Async & Abort[HttpException]) =
+        if declaredLength > maxBytes then
+            Abort.fail(HttpPayloadTooLargeException(declaredLength.bytes, maxBytes.bytes))
+        else
+            Sync.defer(new GrowableByteBuffer).map { buf =>
+                bodyStream.foreach { span =>
+                    val nextSize = buf.size.toLong + span.size.toLong
+                    if nextSize > maxBytes.toLong then
+                        Abort.fail(HttpPayloadTooLargeException(nextSize.bytes, maxBytes.bytes))
+                    else
+                        Sync.defer {
+                            if span.nonEmpty then
+                                val arr = span.toArrayUnsafe
+                                buf.writeBytes(arr, 0, arr.length)
+                        }
+                    end if
+                }.andThen(Sync.defer(if buf.size == 0 then Span.empty[Byte] else Span.fromUnsafe(buf.toByteArray)))
+            }
 
     /** Shared read position of a streamed Content-Length request body: bytes already in hand (never past the declared length) and bytes
       * still on the wire. While a fiber reads from the connection, `Reading` serializes concurrent runs so two readers never pull from
