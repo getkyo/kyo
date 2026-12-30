@@ -839,13 +839,7 @@ private[kyo] object UnsafeServerDispatch:
                         Sync.Unsafe.defer(writeInternalError(streamCtx))
                     )
                 case Result.Success(handlerComputation) =>
-                    // A handler that settles with part of its body still on the connection (an early answer, a filter's refusal)
-                    // ends the connection, and its answer is the place to say so (RFC 9112 section 9.6): a peer that is not told
-                    // would send its next request on a connection about to close. The mark is made once the handler settles,
-                    // before its answer is encoded. A streamed answer that reads the body itself is therefore announced as the
-                    // connection's last as well, which costs the connection's reuse and nothing else.
-                    val announced = Sync.ensure(markIfBodyOwed)(handlerComputation)
-                    dispatchHandler(announced, current, streamCtx, isHead, config, clock, Present(fault))
+                    dispatchHandler(handlerComputation, current, streamCtx, isHead, config, clock, Present(fault), Present(bodyOwed))
             end match
         end serveStreamed
 
@@ -998,9 +992,14 @@ private[kyo] object UnsafeServerDispatch:
       * the kernel through the lift, which nests it as data, and the unrun computation is delivered as the response.
       *
       * @param bodyFault
-      *   For a streamed chunked body, the fault its decode ended with. A handler that read the stream to that fault settles with it
-      *   as a panic, which is answered as the body's fault (a 400 for refused framing, a 413 for a control plane over the limit,
-      *   nothing for a peer that closed), not as the handler's own.
+      *   For a streamed body, the fault its read ended with. A handler that read the stream to that fault settles with it as a failure
+      *   or panic, which is answered as the body's fault (a 400 for refused framing, a 413 for a control plane over the limit, nothing
+      *   for a peer that closed), not as the handler's own.
+      * @param bodyOwed
+      *   For a streamed request body, whether unread bytes remain on the connection. Checked right before writing any non-streaming
+      *   answer (including early halts, domain errors, panics, and HEAD) so the response announces `Connection: close` (RFC 9112
+      *   section 9.6). Skipped before a non-HEAD streaming response because the response stream itself may read the request body to
+      *   completion (echo and transform routes), leaving `settle` to close after the stream finishes if bytes are still owed.
       */
     private def dispatchHandler[Out, E](
         handlerComputation: HttpResponse[Out] < (Async & Abort[E | HttpResponse.Halt]),
@@ -1009,43 +1008,59 @@ private[kyo] object UnsafeServerDispatch:
         isHead: Boolean,
         config: HttpServerConfig,
         clock: Clock,
-        bodyFault: Maybe[AtomicRef[Maybe[Throwable]]] = Absent
+        bodyFault: Maybe[AtomicRef[Maybe[Throwable]]] = Absent,
+        bodyOwed: Maybe[Boolean < Sync] = Absent
     )(using Frame): Unit < Async =
+        // Unsafe: marks the connection for closure on the handler's fiber before the answer's head reads the mark.
+        inline def withBodyOwedCheck(inline action: Unit < Async): Unit < Async =
+            bodyOwed match
+                case Present(owed) =>
+                    owed.map(if _ then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit).andThen(action)
+                case Absent => action
+
         // Abort.run[Any] rather than the precise E | Halt: E is abstract here and has no ConcreteTag.
         Abort.run[Any](handlerComputation).map {
             case Result.Success(response) =>
                 // A cookie field the RFC 6265 grammar refuses fails closed: logged, and a bare 500 goes out in place of the handler's
                 // response, since writing it would add attributes or cookies the handler never set.
                 Abort.recover[HttpCookieException](refused =>
-                    Log.error(s"UnsafeServerDispatch: ${refused.getMessage}, responding 500").andThen(
-                        Sync.Unsafe.defer(writeInternalError(streamCtx))
+                    withBodyOwedCheck(
+                        Log.error(s"UnsafeServerDispatch: ${refused.getMessage}, responding 500").andThen(
+                            Sync.Unsafe.defer(writeInternalError(streamCtx))
+                        )
                     )
                 )(endpoint.encodeResponse(response)(
                     onEmpty = (status, hdrs) =>
-                        Sync.Unsafe.defer {
-                            // The Content-Length: 0 head fully frames the response: no body, and no chunked last-chunk
-                            // terminator (which belongs only to a chunked response and would desync the next response).
-                            discard(streamCtx.respond(status, hdrs.add("Content-Length", "0")))
-                        },
+                        withBodyOwedCheck(
+                            Sync.Unsafe.defer {
+                                // The Content-Length: 0 head fully frames the response: no body, and no chunked last-chunk
+                                // terminator (which belongs only to a chunked response and would desync the next response).
+                                discard(streamCtx.respond(status, hdrs.add("Content-Length", "0")))
+                            }
+                        ),
                     onBuffered = (status, hdrs, responseBody) =>
-                        Sync.Unsafe.defer {
-                            val withLen = hdrs.add("Content-Length", responseBody.size)
-                            val writer  = streamCtx.respond(status, withLen)
-                            // A HEAD response is bodyless (RFC 9112 section 6.3); the Content-Length head frames it, so
-                            // write the body only for a non-HEAD request and never a chunked terminator.
-                            if !isHead then writer.writeBody(responseBody)
-                        },
+                        withBodyOwedCheck(
+                            Sync.Unsafe.defer {
+                                val withLen = hdrs.add("Content-Length", responseBody.size)
+                                val writer  = streamCtx.respond(status, withLen)
+                                // A HEAD response is bodyless (RFC 9112 section 6.3); the Content-Length head frames it, so
+                                // write the body only for a non-HEAD request and never a chunked terminator.
+                                if !isHead then writer.writeBody(responseBody)
+                            }
+                        ),
                     onStreaming = (status, hdrs, responseStream) =>
                         // A response to an HTTP/1.0 request carries no Transfer-Encoding (RFC 9112 section 6.1): its body is the raw
                         // bytes, delimited by the close that follows it, which the head announces whatever the request asked.
                         val http10 = streamCtx.request.isHttp10
                         if isHead then
-                            Sync.Unsafe.defer {
-                                // HEAD mirrors GET's framing header but writes no body and no last-chunk terminator; a HEAD response
-                                // is terminated by the blank line after the head (RFC 9112 section 6.3, RFC 9110 section 9.3.2).
-                                val framed = if http10 then hdrs else hdrs.add("Transfer-Encoding", "chunked")
-                                discard(streamCtx.respond(status, framed))
-                            }
+                            withBodyOwedCheck(
+                                Sync.Unsafe.defer {
+                                    // HEAD mirrors GET's framing header but writes no body and no last-chunk terminator; a HEAD response
+                                    // is terminated by the blank line after the head (RFC 9112 section 6.3, RFC 9110 section 9.3.2).
+                                    val framed = if http10 then hdrs else hdrs.add("Transfer-Encoding", "chunked")
+                                    discard(streamCtx.respond(status, framed))
+                                }
+                            )
                         else
                             Sync.Unsafe.defer {
                                 val framed = if http10 then hdrs else hdrs.add("Transfer-Encoding", "chunked")
@@ -1087,37 +1102,43 @@ private[kyo] object UnsafeServerDispatch:
             case Result.Failure(error) =>
                 error match
                     case halt: HttpResponse.Halt =>
-                        Sync.Unsafe.defer {
-                            RouteUtil.encodeHalt(halt) { (status, hdrs, haltBody) =>
-                                val withLen = hdrs.add("Content-Length", haltBody.size)
-                                val writer  = streamCtx.respond(status, withLen)
-                                // Content-Length framed; write the body only for a non-HEAD response that has content.
-                                // An empty or HEAD response is framed by its head, with no chunked terminator.
-                                if !isHead && haltBody.size > 0 then writer.writeBody(haltBody)
+                        withBodyOwedCheck(
+                            Sync.Unsafe.defer {
+                                RouteUtil.encodeHalt(halt) { (status, hdrs, haltBody) =>
+                                    val withLen = hdrs.add("Content-Length", haltBody.size)
+                                    val writer  = streamCtx.respond(status, withLen)
+                                    // Content-Length framed; write the body only for a non-HEAD response that has content.
+                                    // An empty or HEAD response is framed by its head, with no chunked terminator.
+                                    if !isHead && haltBody.size > 0 then writer.writeBody(haltBody)
+                                }
                             }
-                        }
+                        )
                     case other =>
                         isBodyFault(bodyFault, other).map { bodyFailed =>
                             if bodyFailed then answerBodyFault(streamCtx, other)
                             else
-                                endpoint.encodeError(other) match
-                                    case Present((status, hdrs, errorBody)) =>
-                                        Sync.Unsafe.defer {
-                                            val withLen = hdrs.add("Content-Length", errorBody.size)
-                                            val writer  = streamCtx.respond(status, withLen)
-                                            if !isHead && errorBody.size > 0 then writer.writeBody(errorBody)
-                                        }
-                                    case Absent =>
-                                        Log.error(s"UnsafeServerDispatch: unhandled handler error: $other").andThen(
-                                            Sync.Unsafe.defer(writeInternalError(streamCtx))
-                                        )
+                                withBodyOwedCheck(
+                                    endpoint.encodeError(other) match
+                                        case Present((status, hdrs, errorBody)) =>
+                                            Sync.Unsafe.defer {
+                                                val withLen = hdrs.add("Content-Length", errorBody.size)
+                                                val writer  = streamCtx.respond(status, withLen)
+                                                if !isHead && errorBody.size > 0 then writer.writeBody(errorBody)
+                                            }
+                                        case Absent =>
+                                            Log.error(s"UnsafeServerDispatch: unhandled handler error: $other").andThen(
+                                                Sync.Unsafe.defer(writeInternalError(streamCtx))
+                                            )
+                                )
                         }
             case Result.Panic(t) =>
                 isBodyFault(bodyFault, t).map { bodyFailed =>
                     if bodyFailed then answerBodyFault(streamCtx, t)
                     else
-                        Log.error("UnsafeServerDispatch: handler panic", t).andThen(
-                            Sync.Unsafe.defer(writeInternalError(streamCtx))
+                        withBodyOwedCheck(
+                            Log.error("UnsafeServerDispatch: handler panic", t).andThen(
+                                Sync.Unsafe.defer(writeInternalError(streamCtx))
+                            )
                         )
                 }
         }

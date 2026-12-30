@@ -3751,6 +3751,130 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                 }
             }
         }
+
+        def collectChunkedResponse(outbound: Channel.Unsafe[Span[Byte]])(using Frame): String < (Async & Abort[Closed]) =
+            val sb                                           = new StringBuilder
+            def readMore(): String < (Async & Abort[Closed]) =
+                outbound.safe.take.map { span =>
+                    sb.append(new String(span.toArray, StandardCharsets.US_ASCII))
+                    val s = sb.toString
+                    val h = s.indexOf("\r\n\r\n")
+                    if h >= 0 && s.indexOf("0\r\n\r\n", h + 4) >= 0 then s
+                    else readMore()
+                }
+            readMore()
+        end collectChunkedResponse
+
+        "an echo route streaming a Content-Length request body into a streaming response keeps keep-alive and answers a pipelined GET" in {
+            val echoRoute = HttpRoute.postRaw("echo").request(_.bodyStream).response(_.bodyStream)
+            val echo      = echoRoute.handler(req => HttpResponse.ok.addField("body", req.fields.body))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(echo, hello)
+                    sendRequest(inbound, head("echo", 10) + "hello")
+                    sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectChunkedResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK"), s"observed: $first")
+                        assert(!first.toLowerCase.contains("connection: close"), s"echo route must keep keep-alive, observed: $first")
+                        assert(first.contains("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "an echo route streaming a chunked request body into a streaming response keeps keep-alive and answers a pipelined GET" in {
+            val echoRoute = HttpRoute.postRaw("echo").request(_.bodyStream).response(_.bodyStream)
+            val echo      = echoRoute.handler(req => HttpResponse.ok.addField("body", req.fields.body))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(echo, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+                    )
+                    sendRequest(inbound, "5\r\nworld\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectChunkedResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK"), s"observed: $first")
+                        assert(!first.toLowerCase.contains("connection: close"), s"echo route must keep keep-alive, observed: $first")
+                        assert(first.contains("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a streaming response that ignores an unread request body still drains and closes the connection" in {
+            val ignoreRoute = HttpRoute.postRaw("ignore").request(_.bodyStream).response(_.bodyStream)
+            val ignore      = ignoreRoute.handler(_ =>
+                HttpResponse.ok.addField("body", Stream.init(Seq(Span.fromUnsafe("ok".getBytes(StandardCharsets.US_ASCII)))))
+            )
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(ignore, hello)
+                    sendRequest(inbound, head("ignore", 10) + "hello")
+                    collectChunkedResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.contains("2\r\nok\r\n0\r\n\r\n"), s"observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when a streaming response left the body unread")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "an early halt on a streaming-response route while the request body is owed still announces Connection: close" in {
+            val refuseRoute = HttpRoute.postRaw("refuse-stream").request(_.bodyStream).response(_.bodyStream)
+            val refuse      = refuseRoute.handler(_ => Abort.fail(HttpResponse.Halt(HttpResponse.unauthorized)))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(refuse, hello)
+                    sendRequest(inbound, head("refuse-stream", 10) + "hello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 401 Unauthorized"), s"observed: $first")
+                        assert(
+                            first.toLowerCase.contains("connection: close"),
+                            s"401 halt must announce Connection: close, observed: $first"
+                        )
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close after 401 halt with unread body")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     "mixed streaming and buffered routes on the same path node" - {
