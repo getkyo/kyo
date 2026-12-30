@@ -71,32 +71,34 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
     override def hashCode(): Int = jpath.hashCode()
 
     override private[kyo] def syncDirectory()(using Frame, AllowUnsafe): Result[FileWriteException, Unit] =
-        try
-            val directory  = if jpath.toString.isEmpty then java.nio.file.Paths.get(".") else jpath
-            val attributes = Files.readAttributes(directory, classOf[BasicFileAttributes])
-            if !attributes.isDirectory then Result.fail(FileNotADirectoryException(safe))
-            else
-                NioDirectorySyncPlatform.sync(directory)
-                Result.unit
-            end if
-        catch
-            case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
-            case e: IOException if NioExceptionBoundary.isFileNotFound(e) =>
-                // NIO can collapse ENOTDIR into NoSuchFileException. Inspect the existing ancestor
-                // on this failure path to preserve the directory operation's precise error.
-                @scala.annotation.tailrec
-                def hasFileAncestor(parent: Maybe[java.nio.file.Path]): Boolean = parent match
-                    case Present(path) =>
-                        if Files.exists(path) then !Files.isDirectory(path)
-                        else hasFileAncestor(Maybe(path.getParent))
-                    case Absent => false
-                if hasFileAncestor(Maybe(jpath.getParent)) then Result.fail(FileNotADirectoryException(safe))
-                else Result.fail(FileNotFoundException(safe))
-            case e: IOException if NioExceptionBoundary.isNotDirectory(e) => Result.fail(FileNotADirectoryException(safe))
-            case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
-            case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.SyncDirectory))
-            case e: IOException          => Result.fail(FileIOException(safe, FileSystemOperation.SyncDirectory, e))
-            case e: Throwable            => Result.panic(e)
+        settled {
+            try
+                val directory  = if jpath.toString.isEmpty then java.nio.file.Paths.get(".") else jpath
+                val attributes = Files.readAttributes(directory, classOf[BasicFileAttributes])
+                if !attributes.isDirectory then Result.fail(FileNotADirectoryException(safe))
+                else
+                    NioDirectorySyncPlatform.sync(directory)
+                    Result.unit
+                end if
+            catch
+                case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
+                case e: IOException if NioExceptionBoundary.isFileNotFound(e) =>
+                    // NIO can collapse ENOTDIR into NoSuchFileException. Inspect the existing ancestor
+                    // on this failure path to preserve the directory operation's precise error.
+                    @scala.annotation.tailrec
+                    def hasFileAncestor(parent: Maybe[java.nio.file.Path]): Boolean = parent match
+                        case Present(path) =>
+                            if Files.exists(path) then !Files.isDirectory(path)
+                            else hasFileAncestor(Maybe(path.getParent))
+                        case Absent => false
+                    if hasFileAncestor(Maybe(jpath.getParent)) then Result.fail(FileNotADirectoryException(safe))
+                    else Result.fail(FileNotFoundException(safe))
+                case e: IOException if NioExceptionBoundary.isNotDirectory(e) => Result.fail(FileNotADirectoryException(safe))
+                case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
+                case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.SyncDirectory))
+                case e: IOException          => Result.fail(FileIOException(safe, FileSystemOperation.SyncDirectory, e))
+                case e: Throwable            => Result.panic(e)
+        }
 
     // --- Inspection ---
 
@@ -108,36 +110,40 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
         Frame
     )
         : Result[FileInvalidPathException | FileAccessDeniedException | FileIOException, Boolean] =
-        try
-            val options = if followLinks then Array.empty[LinkOption] else Array(LinkOption.NOFOLLOW_LINKS)
-            discard(Files.readAttributes(jpath, classOf[BasicFileAttributes], options*))
-            Result.succeed(true)
-        catch
-            case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
-            case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.succeed(false)
-            case _: NotDirectoryException                                 => Result.succeed(false)
-            case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
-            case e: IOException          => Result.fail(FileIOException(safe, FileSystemOperation.Exists, e))
-            case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.Exists))
-            case e: Throwable            => Result.panic(e)
+        settledBy {
+            try
+                val options = if followLinks then Array.empty[LinkOption] else Array(LinkOption.NOFOLLOW_LINKS)
+                discard(Files.readAttributes(jpath, classOf[BasicFileAttributes], options*))
+                Result.succeed(true)
+            catch
+                case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
+                case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.succeed(false)
+                case _: NotDirectoryException                                 => Result.succeed(false)
+                case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
+                case e: IOException          => Result.fail(FileIOException(safe, FileSystemOperation.Exists, e))
+                case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.Exists))
+                case e: Throwable            => Result.panic(e)
+        }(result => result == Result.succeed(false) || isMissed(result))
 
-    def isDirectory()(using AllowUnsafe): Boolean    = Files.isDirectory(jpath)
-    def isRegularFile()(using AllowUnsafe): Boolean  = Files.isRegularFile(jpath)
-    def isSymbolicLink()(using AllowUnsafe): Boolean = Files.isSymbolicLink(jpath)
+    def isDirectory()(using AllowUnsafe): Boolean    = attributes().exists(_.isDirectory)
+    def isRegularFile()(using AllowUnsafe): Boolean  = attributes().exists(_.isRegularFile)
+    def isSymbolicLink()(using AllowUnsafe): Boolean = attributes(LinkOption.NOFOLLOW_LINKS).exists(_.isSymbolicLink)
 
     def realPath()(using
         AllowUnsafe,
         Frame
     )
         : Result[FileInvalidPathException | FileNotFoundException | FileAccessDeniedException | FileIOException, Path] =
-        try Result.succeed(Path.of(jpath.toRealPath()))
-        catch
-            case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
-            case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.fail(FileNotFoundException(safe))
-            case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
-            case e: IOException          => Result.fail(FileIOException(safe, FileSystemOperation.RealPath, e))
-            case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.RealPath))
-            case e: Throwable            => Result.panic(e)
+        settled {
+            try Result.succeed(Path.of(jpath.toRealPath()))
+            catch
+                case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
+                case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.fail(FileNotFoundException(safe))
+                case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
+                case e: IOException          => Result.fail(FileIOException(safe, FileSystemOperation.RealPath, e))
+                case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.RealPath))
+                case e: Throwable            => Result.panic(e)
+        }
 
     // --- Read ---
 
@@ -272,14 +278,18 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
     def mkFile()(using AllowUnsafe, Frame): Result[FileStructureException, Unit] =
         catchFs(FileSystemOperation.Create) {
             ensureParent(jpath)
-            if !Files.exists(jpath) then discard(Files.createFile(jpath))
+            if !attributes().isDefined then discard(Files.createFile(jpath))
         }
 
     def list()(using AllowUnsafe, Frame): Result[FileStructureException, Chunk[Path]] =
         catchFs(FileSystemOperation.List) {
-            val jstream = Files.list(jpath)
-            try Chunk.from(jstream.iterator().asScala.map(p => NioPathUnsafe(p).safe).toList)
-            finally jstream.close()
+            def entries: Chunk[java.nio.file.Path] =
+                val jstream = Files.list(jpath)
+                try Chunk.from(jstream.iterator().asScala.toList)
+                finally jstream.close()
+            end entries
+            val settledEntries = if Platform.isWindows then ReplacesInFlight.host.list(jpath)(entries) else entries
+            settledEntries.map(p => NioPathUnsafe(p).safe)
         }
 
     def list(glob: Glob, caseSensitivity: Glob.CaseSensitivity)(using AllowUnsafe, Frame): Result[FileStructureException, Chunk[Path]] =
@@ -289,41 +299,53 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
         AllowUnsafe,
         Frame
     ): Result[FileStructureException, Unit] =
-        try
-            val target = toNioPath(to)
-            if options.createFolders then ensureParentOf(target)
-            if options.atomicity == Path.Atomicity.Required then
-                NioAtomicMovePlatform.move(jpath, target, options.replace)
-            else
-                if options.replace == Path.Replace.Existing then clearDirectoryTarget(target)
-                val opts = buildMoveOptions(options.replace)
-                discard(Files.move(jpath, target, opts*))
-            end if
-            Result.succeed(())
-        catch
-            case e: IOException if NioExceptionBoundary.isInterrupted(e) => Result.panic(e)
-            case e: IOException if options.atomicity == Path.Atomicity.Required && NioExceptionBoundary.isAtomicMoveUnsupported(e) =>
-                Result.fail(FileAtomicMoveUnsupportedException(safe, to))
-            case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.Move))
-            case e: IOException          => Result.fail(translatePlacement(to, FileSystemOperation.Move, e))
-            case e: Throwable            => Result.panic(e)
+        def attempt(target: java.nio.file.Path): Result[FileStructureException, Unit] =
+            try
+                if options.createFolders then ensureParentOf(target)
+                if options.atomicity == Path.Atomicity.Required then
+                    NioAtomicMovePlatform.move(jpath, target, options.replace)
+                else
+                    if options.replace == Path.Replace.Existing then clearDirectoryTarget(target)
+                    val opts = buildMoveOptions(options.replace)
+                    discard(Files.move(jpath, target, opts*))
+                end if
+                Result.succeed(())
+            catch
+                case e: IOException if NioExceptionBoundary.isInterrupted(e) => Result.panic(e)
+                case e: IOException if options.atomicity == Path.Atomicity.Required && NioExceptionBoundary.isAtomicMoveUnsupported(e) =>
+                    Result.fail(FileAtomicMoveUnsupportedException(safe, to))
+                case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.Move))
+                case e: IOException          => Result.fail(translatePlacement(to, FileSystemOperation.Move, e))
+                case e: Throwable            => Result.panic(e)
+        Result.catching[InvalidPathException](toNioPath(to))
+            .mapFailure(e => FileInvalidPathException(e.getInput, FileSystemOperation.Move))
+            .flatMap { target =>
+                val replacesInOneStep = options.atomicity == Path.Atomicity.Required && options.replace == Path.Replace.Existing
+                if Platform.isWindows && replacesInOneStep then
+                    ReplacesInFlight.host.replace(jpath, target)(attempt(target))(isMissed)
+                else settled(attempt(target))
+                end if
+            }
+    end move
 
     def copy(to: Path, options: Path.CopyOptions)(using
         AllowUnsafe,
         Frame
     ): Result[FileStructureException, Unit] =
-        try
-            val target = toNioPath(to)
-            if options.createFolders then ensureParentOf(target)
-            if options.replace == Path.Replace.Existing then clearDirectoryTarget(target)
-            val opts = buildCopyOptions(options)
-            discard(Files.copy(jpath, target, opts*))
-            Result.unit
-        catch
-            case e: IOException if NioExceptionBoundary.isInterrupted(e) => Result.panic(e)
-            case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.Copy))
-            case e: IOException          => Result.fail(translatePlacement(to, FileSystemOperation.Copy, e))
-            case e: Throwable            => Result.panic(e)
+        settled {
+            try
+                val target = toNioPath(to)
+                if options.createFolders then ensureParentOf(target)
+                if options.replace == Path.Replace.Existing then clearDirectoryTarget(target)
+                val opts = buildCopyOptions(options)
+                discard(Files.copy(jpath, target, opts*))
+                Result.unit
+            catch
+                case e: IOException if NioExceptionBoundary.isInterrupted(e) => Result.panic(e)
+                case e: InvalidPathException => Result.fail(FileInvalidPathException(e.getInput, FileSystemOperation.Copy))
+                case e: IOException          => Result.fail(translatePlacement(to, FileSystemOperation.Copy, e))
+                case e: Throwable            => Result.panic(e)
+        }
 
     /** Applies the JDK's replacement rule for a directory target, which Scala Native's move and copy do not: a directory
       * with entries refuses the replacement and an empty one is removed first.
@@ -347,14 +369,14 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
             case _                                           => translateIoe(safe, operation, e)
 
     def remove()(using AllowUnsafe, Frame): Result[FileStructureException, Boolean] =
-        catchFs(FileSystemOperation.Remove)(Files.deleteIfExists(jpath))
+        catchFs(FileSystemOperation.Remove)(settledBy(Files.deleteIfExists(jpath))(!_))
 
     def removeExisting()(using AllowUnsafe, Frame): Result[FileStructureException, Unit] =
         catchFs(FileSystemOperation.Remove)(Files.delete(jpath))
 
     def removeAll()(using AllowUnsafe, Frame): Result[FileStructureException, Unit] =
         catchFs(FileSystemOperation.Remove) {
-            if Files.exists(jpath) then
+            if attributes().isDefined then
                 val visitor = new SimpleFileVisitor[java.nio.file.Path]:
                     override def visitFile(p: java.nio.file.Path, a: BasicFileAttributes): FileVisitResult =
                         Files.delete(p); FileVisitResult.CONTINUE
@@ -391,7 +413,7 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
 
     // --- Positioned channel ---
 
-    private def prepareChannelParent(open: FileSystem.WriteOpen)(using Frame): Result[FileStructureException, Unit] =
+    private def prepareChannelParent(open: FileSystem.WriteOpen)(using Frame, AllowUnsafe): Result[FileStructureException, Unit] =
         if open == FileSystem.WriteOpen.Existing then Result.unit
         else
             // A parent conflict cannot be resolved by choosing a different filename.
@@ -448,17 +470,20 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
     // collapses. When neither resolves, the normalized absolute path is the best name available.
     private def registryKey(using AllowUnsafe): String =
         val absolute = jpath.toAbsolutePath.normalize()
-        try absolute.toRealPath().toString
-        catch
-            case _: IOException =>
-                val parent = absolute.getParent
-                val name   = absolute.getFileName
-                if parent == null || name == null then absolute.toString
-                else
-                    try parent.toRealPath().resolve(name).toString
-                    catch case _: IOException => absolute.toString
-                end if
-        end try
+        val resolved =
+            settledBy {
+                try Present(absolute.toRealPath().toString)
+                catch case _: IOException => Absent
+            }(_.isEmpty)
+        resolved.getOrElse {
+            val parent = absolute.getParent
+            val name   = absolute.getFileName
+            if parent == null || name == null then absolute.toString
+            else
+                try parent.toRealPath().resolve(name).toString
+                catch case _: IOException => absolute.toString
+            end if
+        }
     end registryKey
 
     // The claim is taken on a sentinel sibling, never on the data file. POSIX releases every fcntl
@@ -582,7 +607,28 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
             case _: DirectoryNotEmptyException               => FileDirectoryNotEmptyException(path)
             case _                                           => FileIOException(path, operation, e)
 
-    private def catchRead[A](expr: => A)(using Frame): Result[FileReadException, A] =
+    /** Looks again when a replacement of this file made it look absent or denied. Only Windows shows that. */
+    private def settled[E >: FileNotFoundException, A](attempt: => Result[E, A])(using AllowUnsafe): Result[E, A] =
+        settledBy(attempt)(isMissed)
+
+    private def isMissed(result: Result[Any, Any]): Boolean =
+        result match
+            case Result.Failure(_: FileNotFoundException | _: FileAccessDeniedException) => true
+            case _                                                                       => false
+
+    private def settledBy[A](attempt: => A)(missed: A => Boolean)(using AllowUnsafe): A =
+        if Platform.isWindows then ReplacesInFlight.host.lookup(jpath)(attempt)(missed) else attempt
+
+    /** The attributes of this file, absent when they cannot be read. Unlike the checks in `Files`, which answer false for a
+      * file of another kind too, this tells a missing file apart.
+      */
+    private def attributes(options: LinkOption*)(using AllowUnsafe): Maybe[BasicFileAttributes] =
+        settledBy {
+            try Present(Files.readAttributes(jpath, classOf[BasicFileAttributes], options*))
+            catch case _: IOException => Absent
+        }(_.isEmpty)
+
+    private[internal] def catchRead[A](expr: => A)(using Frame, AllowUnsafe): Result[FileReadException, A] = settled {
         try Result.succeed(expr)
         catch
             case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
@@ -595,8 +641,9 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
                 Result.fail(FileIsADirectoryException(safe))
             case e: IOException => Result.fail(FileIOException(safe, FileSystemOperation.Read, e))
             case e: Throwable   => Result.panic(e)
+    }
 
-    private def catchWrite[A](expr: => A)(using Frame): Result[FileWriteException, A] =
+    private[internal] def catchWrite[A](expr: => A)(using Frame, AllowUnsafe): Result[FileWriteException, A] = settled {
         try Result.succeed(expr)
         catch
             case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
@@ -611,28 +658,36 @@ final private[kyo] class NioPathUnsafe(val jpath: java.nio.file.Path) extends Pa
                 Result.fail(FileIsADirectoryException(safe))
             case e: IOException => Result.fail(FileIOException(safe, FileSystemOperation.Write, e))
             case e: Throwable   => Result.panic(e)
+    }
 
-    private def catchChannelWrite[A](expr: => A)(using Frame): Result[FileWriteException | FileStructureException, A] =
-        try Result.succeed(expr)
-        catch
-            case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
-            case e: java.nio.file.FileAlreadyExistsException              => Result.fail(FileAlreadyExistsException(safe))
-            case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.fail(FileNotFoundException(safe))
-            case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
-            case e: IOException => Result.fail(FileIOException(safe, FileSystemOperation.Channel, e))
-            case e: Throwable   => Result.panic(e)
+    private def catchChannelWrite[A](expr: => A)(using Frame, AllowUnsafe): Result[FileWriteException | FileStructureException, A] =
+        settled {
+            try Result.succeed(expr)
+            catch
+                case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
+                case e: java.nio.file.FileAlreadyExistsException              => Result.fail(FileAlreadyExistsException(safe))
+                case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.fail(FileNotFoundException(safe))
+                case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
+                case e: IOException => Result.fail(FileIOException(safe, FileSystemOperation.Channel, e))
+                case e: Throwable   => Result.panic(e)
+        }
 
-    private def catchFs[A](operation: FileSystemOperation)(expr: => A)(using Frame): Result[FileStructureException, A] =
-        try Result.succeed(expr)
-        catch
-            case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
-            case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.fail(FileNotFoundException(safe))
-            case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
-            case e: java.nio.file.FileAlreadyExistsException              => Result.fail(FileAlreadyExistsException(safe))
-            case e: DirectoryNotEmptyException                            => Result.fail(FileDirectoryNotEmptyException(safe))
-            case e: IOException if NioExceptionBoundary.isNotDirectory(e) => Result.fail(FileNotADirectoryException(safe))
-            case e: IOException                                           => Result.fail(FileIOException(safe, operation, e))
-            case e: Throwable                                             => Result.panic(e)
+    private[internal] def catchFs[A](operation: FileSystemOperation)(expr: => A)(using
+        Frame,
+        AllowUnsafe
+    ): Result[FileStructureException, A] =
+        settled {
+            try Result.succeed(expr)
+            catch
+                case e: IOException if NioExceptionBoundary.isInterrupted(e)  => Result.panic(e)
+                case e: IOException if NioExceptionBoundary.isFileNotFound(e) => Result.fail(FileNotFoundException(safe))
+                case e: AccessDeniedException                                 => Result.fail(FileAccessDeniedException(safe))
+                case e: java.nio.file.FileAlreadyExistsException              => Result.fail(FileAlreadyExistsException(safe))
+                case e: DirectoryNotEmptyException                            => Result.fail(FileDirectoryNotEmptyException(safe))
+                case e: IOException if NioExceptionBoundary.isNotDirectory(e) => Result.fail(FileNotADirectoryException(safe))
+                case e: IOException                                           => Result.fail(FileIOException(safe, operation, e))
+                case e: Throwable                                             => Result.panic(e)
+        }
 
 end NioPathUnsafe
 

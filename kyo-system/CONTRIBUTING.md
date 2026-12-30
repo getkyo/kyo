@@ -104,6 +104,22 @@ Movement and copying use `Path.MoveOptions` and `Path.CopyOptions`. File writes 
 `Path.WriteOptions`. Add policy fields to these values instead of restoring Boolean argument
 clusters. Required atomicity must either succeed atomically or fail before mutating the target.
 
+No Windows call replaces a file in one visible step. When the NTFS log fills up during a rename (counted
+by the volume's `LogFileFullExceptions`), a lookup of the target answers "not found", and a listing
+leaves it out, until the call returns. Measured gaps lasted up to 1.3 seconds, so a timed retry is no
+substitute. Creating the target blocks until the rename ends, so creation needs no care. Keep the order
+of the two renames in `NioAtomicMovePlatform`: the POSIX rename used first, on a target that nobody has
+open, can leave a file that refuses every later replacement. `ReplacesInFlight` hides the gap inside one
+process: a replacing atomic move registers its target, and a lookup that misses while a replacement of
+that file runs waits for it to end and looks again. A genuine miss that overlapped no such replacement
+costs nothing more. Windows can also deny access to a file for a moment while it is replaced, which is
+handled in the same way. A lookup waits at most ten times, because an answer can also be genuine while a
+file is replaced over and over: denied by its permissions, or missing because something consumes it. Every lookup by path in the JVM and Native backend must therefore go through
+`settled`, `settledBy`, or one of the `catch` helpers that use them, and a listing through
+`ReplacesInFlight.list`. A walk reads its directories lazily through NIO and is not covered. A lookup inside a tracked move must
+not, because it would wait for its own move. The Node backend needs none of this: its file calls are
+synchronous on one thread, so no lookup overlaps a move.
+
 ## Scoped channels and durable replacement
 
 `Path.ReadChannel[S]`, `Path.WriteChannel[S]`, and `Path.ReadWriteChannel[S]` expose positioned

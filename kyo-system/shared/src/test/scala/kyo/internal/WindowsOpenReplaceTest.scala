@@ -33,6 +33,22 @@ class WindowsOpenReplaceTest extends kyo.test.Test[Any]:
         }
     }
 
+    "tries a refused rename again, but not forever, and no other failure" in {
+        def outcome(errors: Int*): (Boolean, Int) =
+            var calls    = 0
+            val accepted = WindowsOpenReplace.untilAccepted { () =>
+                calls += 1
+                errors(math.min(calls, errors.size) - 1)
+            }
+            (accepted, calls)
+        end outcome
+        assert(outcome(0) == (true, 1))
+        assert(outcome(5, 5, 0) == (true, 3))
+        assert(outcome(5) == (false, 10))
+        assert(outcome(32) == (false, 1))
+        assert(outcome(5, 2) == (false, 2))
+    }
+
     "a replacing move replaces a file a channel holds open" in {
         Kyo.foreachDiscard(Chunk(Path.Atomicity.Required, Path.Atomicity.Allowed)) { atomicity =>
             Scope.run {
