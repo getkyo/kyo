@@ -828,20 +828,30 @@ private[kyo] object UnsafeServerDispatch:
         else if lookup.isStreamingRequest && request.contentLength > 0 then
             // Content-Length streaming: the body is read from the connection as the handler pulls it, so a body larger than
             // maxContentLength streams without being held, and a handler can answer before the peer has sent all of it. Bytes past the
-            // declared length are the next request's. `received` says whether the body's last byte was read; until it is, the rest of
-            // the body is on the connection, and a keep-alive restart would read it as the next request (RFC 9112 section 9.3).
+            // declared length are the next request's. The read position (bytes in hand, bytes still on the wire) lives in a shared
+            // AtomicRef, so every run advances the same cursor and a second read after the body has been drained comes back empty,
+            // matching chunked bodies. While `onWire > 0`, the rest of the body is still on the connection, and a keep-alive restart
+            // would read it as the next request (RFC 9112 section 9.3).
             val initialBytes = streamCtx.takeBodySpan()
+            val cl           = request.contentLength
+            val initialPos   =
+                if initialBytes.size >= cl then
+                    if initialBytes.size > cl then streamCtx.setLeftover(initialBytes.slice(cl, initialBytes.size))
+                    streamCtx.bodyComplete()
+                    BodyPosition.Ready(if initialBytes.size == cl then initialBytes else initialBytes.slice(0, cl), 0)
+                else BodyPosition.Ready(initialBytes, cl - initialBytes.size)
             AtomicRef.initWith[Maybe[Throwable], Unit, Async & Scope](Absent) { fault =>
-                AtomicBoolean.initWith(false) { received =>
+                AtomicRef.initWith[BodyPosition, Unit, Async & Scope](initialPos) { position =>
                     val bodyStream = Stream[Span[Byte], Async & Abort[HttpException]] {
-                        emitContentLengthBody(streamCtx, initialBytes, request.contentLength, fault, received)
+                        emitContentLengthBody(streamCtx, position, fault)
                     }
+                    val bodyOwed = position.get.map(_.onWire > 0)
                     // Unsafe: marks the connection for closure on the handler's fiber, before its completion reads the mark. The close
                     // drains the body the handler left unread before it reclaims the connection.
-                    val settle = received.get.map { r =>
-                        if !r then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
+                    val settle = bodyOwed.map { owed =>
+                        if owed then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
                     }
-                    Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, received.get.map(!_)))
+                    Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, bodyOwed))
                 }
             }
         else
@@ -1081,53 +1091,117 @@ private[kyo] object UnsafeServerDispatch:
         }
     end dispatchHandler
 
-    /** Emits a Content-Length request body as the handler pulls it: `pending`, the bytes that arrived with the head, then reads from the
-      * connection until `remaining` more bytes have been emitted. The body's last byte is recorded in `received` and the connection's
-      * read phase before it is emitted, since a handler that has what it needs may stop pulling there; any bytes read past it are the
-      * next request's. A connection that closes first fails the stream with a truncated-body fault, recorded in `fault` so that a
-      * handler failing with it is not answered: the peer is gone.
+    /** Shared read position of a streamed Content-Length request body: bytes already in hand (never past the declared length) and bytes
+      * still on the wire. While a fiber reads from the connection, `Reading` serializes concurrent runs so two readers never pull from
+      * the connection at once and read past the body into the next request.
+      */
+    private enum BodyPosition:
+        def onWire: Int
+        case Ready(inHand: Span[Byte], onWire: Int)
+        case Reading(onWire: Int, done: Promise.Unsafe[Unit, Any])
+    end BodyPosition
+
+    private object BodyPosition:
+        val Done: BodyPosition = Ready(Span.empty, 0)
+
+    /** Emits a Content-Length request body from the shared `position` as a consumer pulls it: first any bytes already in hand, then
+      * reads from the connection until `onWire` reaches zero. Each run advances `position`, so a second run after the body has been
+      * drained completes empty, and a partial run leaves the remaining bytes for a later run. When the last body byte is read, any bytes
+      * past the declared length are handed to the connection as leftover and the body phase ends before the chunk is emitted, since a
+      * consumer that has what it needs may stop pulling there. A connection that closes first fails the stream with a truncated-body
+      * fault, recorded in `fault` so that a handler failing with it is not answered and a later run observes the same fault.
       */
     private def emitContentLengthBody(
         streamCtx: Http1StreamContext,
-        pending: Span[Byte],
-        remaining: Int,
-        fault: AtomicRef[Maybe[Throwable]],
-        received: AtomicBoolean
+        position: AtomicRef[BodyPosition],
+        fault: AtomicRef[Maybe[Throwable]]
     )(using Frame): Unit < (Emit[Chunk[Span[Byte]]] & Async & Abort[HttpException]) =
-        if pending.size >= remaining then
-            // Unsafe: hands the bytes past the body to the connection's context and ends the body phase before the flag the settle reads.
+        def step(): Loop.Outcome[Unit, Unit] < (Emit[Chunk[Span[Byte]]] & Async & Abort[HttpException]) =
+            // Unsafe: reads and atomically advances the shared BodyPosition cursor.
             Sync.Unsafe.defer {
-                if pending.size > remaining then streamCtx.setLeftover(pending.slice(remaining, pending.size))
-                streamCtx.bodyComplete()
-            }.andThen(received.set(true)).andThen {
-                if remaining > 0 then Emit.value(Chunk(if pending.size == remaining then pending else pending.slice(0, remaining)))
-                else Kyo.unit
+                val curr = position.unsafe.get()
+                curr match
+                    case BodyPosition.Ready(inHand, onWire) if inHand.nonEmpty =>
+                        val next = if onWire == 0 then BodyPosition.Done else BodyPosition.Ready(Span.empty, onWire)
+                        if position.unsafe.compareAndSet(curr, next) then
+                            Emit.valueWith(Chunk(inHand))(Loop.continue)
+                        else Loop.continue
+                    case BodyPosition.Ready(_, 0) =>
+                        Loop.done(())
+                    case BodyPosition.Ready(_, onWire) =>
+                        fault.get.map {
+                            case Present(e: HttpException) => Abort.fail(e)
+                            case Present(t)                => Abort.panic(t)
+                            case Absent                    =>
+                                readNextContentLengthSpan(streamCtx, position, curr, onWire, fault).map {
+                                    case Present(span) if span.nonEmpty => Emit.valueWith(Chunk(span))(Loop.continue)
+                                    case _                              => Loop.continue
+                                }
+                        }
+                    case BodyPosition.Reading(_, done) =>
+                        done.safe.get.andThen(Loop.continue)
+                end match
             }
-        else
-            val emitted = if pending.isEmpty then Kyo.unit else Emit.value(Chunk(pending))
-            emitted.andThen {
-                // Bytes already in hand are taken without announcing a wait: the idle timer reads the announcement on its own carrier,
-                // and a wait announced for a take that returns at once would read as the peer's silence.
-                val inbound = streamCtx.bodyChannel.safe
-                Abort.run[Closed](
-                    inbound.poll.map {
-                        case Present(span) => span
-                        case Absent        => Sync.Unsafe.defer(streamCtx.awaitPeer()).andThen(inbound.take)
-                    }
-                ).map {
-                    case Result.Success(span) =>
-                        // Unsafe: counts the read for the idle timer.
-                        Sync.Unsafe.defer(streamCtx.noteBodyProgress()).andThen(
-                            emitContentLengthBody(streamCtx, span, remaining - pending.size, fault, received)
-                        )
-                    case Result.Failure(_: Closed) =>
-                        val truncated = HttpConnectionClosedException(HttpConnectionClosedException.Phase.BodyTruncated)
-                        fault.set(Present(truncated)).andThen(Abort.fail(truncated))
-                    case Result.Panic(t) => Abort.panic(t)
+
+        Loop.foreach(step())
+    end emitContentLengthBody
+
+    private def readNextContentLengthSpan(
+        streamCtx: Http1StreamContext,
+        position: AtomicRef[BodyPosition],
+        expected: BodyPosition,
+        onWire: Int,
+        fault: AtomicRef[Maybe[Throwable]]
+    )(using Frame): Maybe[Span[Byte]] < (Async & Abort[HttpException]) =
+        // Unsafe: allocates an uninterruptible completion promise and coordinates exclusive reads from `streamCtx.bodyChannel`.
+        Sync.Unsafe.defer {
+            val done    = Promise.Unsafe.initUninterruptible[Unit, Any]()
+            val reading = BodyPosition.Reading(onWire, done)
+            Sync.ensure(
+                Sync.Unsafe.defer {
+                    if position.unsafe.compareAndSet(reading, BodyPosition.Ready(Span.empty, onWire)) then
+                        done.completeUnitDiscard()
+                }
+            ) {
+                Sync.Unsafe.defer(position.unsafe.compareAndSet(expected, reading)).map { won =>
+                    if !won then Absent
+                    else
+                        // Bytes already in hand are taken without announcing a wait: the idle timer reads the announcement on its own
+                        // carrier, and a wait announced for a take that returns at once would read as the peer's silence.
+                        val inbound = streamCtx.bodyChannel.safe
+                        Abort.run[Closed](
+                            inbound.poll.map {
+                                case Present(span) => span
+                                case Absent        => Sync.Unsafe.defer(streamCtx.awaitPeer()).andThen(inbound.take)
+                            }
+                        ).map {
+                            case Result.Success(span) =>
+                                // Unsafe: counts the read for the idle timer, hands any bytes past the body to the connection's context,
+                                // ends the body phase, and advances the shared position before emitting.
+                                Sync.Unsafe.defer {
+                                    streamCtx.noteBodyProgress()
+                                    val bodySpan =
+                                        if span.size >= onWire then
+                                            if span.size > onWire then streamCtx.setLeftover(span.slice(onWire, span.size))
+                                            streamCtx.bodyComplete()
+                                            position.unsafe.set(BodyPosition.Done)
+                                            if span.size == onWire then span else span.slice(0, onWire)
+                                        else
+                                            position.unsafe.set(BodyPosition.Ready(Span.empty, onWire - span.size))
+                                            span
+                                    done.completeUnitDiscard()
+                                    Present(bodySpan)
+                                }
+                            case Result.Failure(_: Closed) =>
+                                val truncated = HttpConnectionClosedException(HttpConnectionClosedException.Phase.BodyTruncated)
+                                fault.set(Present(truncated)).andThen(Abort.fail(truncated))
+                            case Result.Panic(t) =>
+                                fault.set(Present(t)).andThen(Abort.panic(t))
+                        }
                 }
             }
-        end if
-    end emitContentLengthBody
+        }
+    end readNextContentLengthSpan
 
     /** Puts one span of a streamed response, the wait for the peer to take it bounded by the idle timeout: a peer that takes nothing for a
       * whole window has stopped reading, and the timer that bounds the wait for a buffered answer to be read covers no put made on the

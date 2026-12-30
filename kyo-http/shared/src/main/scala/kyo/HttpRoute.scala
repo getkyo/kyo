@@ -328,8 +328,10 @@ object HttpRoute:
         ): RequestDef[In & N ~ Span[Byte]] =
             add(Field.Body(fieldName, ContentType.Binary, description))
 
-        /** A body streamed as it arrives. The stream fails with `HttpException` when the body ends before its framing says it should, or
-          * its framing is refused: a consumer handles that failure or its row names it.
+        /** A body streamed as it arrives. The stream reads from the connection once, for both `Content-Length` and chunked bodies: running
+          * it a second time after it has been drained yields an empty stream, so a filter that inspects the body must buffer it or replace
+          * the field for downstream handlers. The stream fails with `HttpException` when the body ends before its framing says it should,
+          * or its framing is refused: a consumer handles that failure or its row names it.
           */
         def bodyStream: RequestDef[In & "body" ~ Stream[Span[Byte], Async & Abort[HttpException]]] =
             add(Field.Body("body", ContentType.ByteStream, ""))
@@ -340,6 +342,9 @@ object HttpRoute:
         )(using Fields.Pin[N]): RequestDef[In & N ~ Stream[Span[Byte], Async & Abort[HttpException]]] =
             add(Field.Body(fieldName, ContentType.ByteStream, description))
 
+        /** An NDJSON body streamed as it arrives. Like `bodyStream`, the underlying connection stream is single-pass for both
+          * `Content-Length` and chunked bodies: a second run after the body has been drained yields an empty stream.
+          */
         inline def bodyNdjson[V](using
             schema: Schema[V],
             emitTag: Tag[Emit[Chunk[V]]]
@@ -373,6 +378,9 @@ object HttpRoute:
         ): RequestDef[In & N ~ Seq[HttpRequest.Part]] =
             add(Field.Body(fieldName, ContentType.Multipart, description))
 
+        /** A multipart body streamed part by part as it arrives. Like `bodyStream`, the underlying connection stream is single-pass for
+          * both `Content-Length` and chunked bodies: a second run after the body has been drained yields an empty stream.
+          */
         def bodyMultipartStream: RequestDef[In & "body" ~ Stream[HttpRequest.Part, Async & Abort[HttpException]]] =
             add(Field.Body("body", ContentType.MultipartStream, ""))
 

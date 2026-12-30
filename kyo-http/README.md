@@ -368,6 +368,8 @@ val handler =
 
 The convenience handlers above cover the most common case of response-only streaming. For full control, routes support streaming in both directions and in combination. Request bodies can be streamed with `.bodyStream` (raw bytes), `.bodyNdjson[V]` (newline-delimited JSON), and `.bodyMultipartStream` (multipart parts). Response bodies support `.bodyStream`, `.bodyNdjson[V]`, `.bodySseJson[V]`, and `.bodySseText`. A single route can combine both, for example accepting an NDJSON request body and responding with an SSE stream. See [Describing Endpoints with Routes](#describing-endpoints-with-routes) for details.
 
+A streamed request body reads directly from the connection once, regardless of whether the request uses `Content-Length` or `Transfer-Encoding: chunked`: every run shares the same read position, so a second run after the body has been drained returns empty. A filter that inspects a streamed request body before calling the handler (for example, verifying a signature) must buffer the bytes and pass them along or replace the body field.
+
 ### Configuration
 
 `HttpServerConfig` controls binding options like port, host, and content limits:

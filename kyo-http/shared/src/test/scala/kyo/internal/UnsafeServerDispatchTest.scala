@@ -3441,6 +3441,176 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                 }
             }
         }
+
+        def readText(body: Stream[Span[Byte], Async & Abort[HttpException]])(using Frame): String < (Async & Abort[HttpException]) =
+            body.run.map(spans => spans.map(s => new String(s.toArray, StandardCharsets.US_ASCII)).mkString)
+
+        "reading the body twice returns empty on the second run and leaves a pipelined GET intact" in {
+            val twiceRoute = HttpRoute.postRaw("twice").request(_.bodyStream).response(_.bodyText)
+            val twice      = twiceRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body)
+                    second <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(twice, hello)
+                    sendRequest(inbound, head("twice", 10) + "hello")
+                    sendRequest(inbound, "world")
+                    sendRequest(inbound, "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhelloworld|"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "reading the body twice with nothing pipelined behind returns empty on the second run instead of hanging" in {
+            val twiceRoute = HttpRoute.postRaw("twice").request(_.bodyStream).response(_.bodyText)
+            val twice      = twiceRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body)
+                    second <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(twice)
+                    sendRequest(inbound, head("twice", 10) + "hello")
+                    sendRequest(inbound, "world")
+                    collectResponse(outbound).map { response =>
+                        assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("\r\n\r\nhelloworld|"), s"observed: $response")
+                        assert(!inbound.closed())
+                    }
+                }
+            }
+        }
+
+        "reading a body that arrived whole with its head twice returns empty on the second run and leaves a pipelined GET intact" in {
+            val twiceRoute = HttpRoute.postRaw("twice").request(_.bodyStream).response(_.bodyText)
+            val twice      = twiceRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body)
+                    second <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(twice, hello)
+                    sendRequest(inbound, head("twice", 10) + "helloworld" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhelloworld|"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a second read after a partial first read continues from the remaining bytes and leaves a pipelined GET intact" in {
+            val splitRoute = HttpRoute.postRaw("split").request(_.bodyStream).response(_.bodyText)
+            val split      = splitRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body.take(1))
+                    second <- readText(req.fields.body)
+                    third  <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second|$third")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(split, hello)
+                    sendRequest(inbound, head("split", 10) + "hello")
+                    sendRequest(inbound, "world" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhello|world|"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a second read after a truncated body fails with the same HttpConnectionClosedException without replaying bytes" in {
+            Promise.init[(String, Result[HttpException, Unit], String, Result[HttpException, Unit]), Any].map { outcome =>
+                Latch.init(1).map { firstRead =>
+                    val route   = HttpRoute.postRaw("upload").request(_.bodyStream).response(_.bodyText)
+                    val handler = route.handler { req =>
+                        for
+                            seen1 <- AtomicRef.init("")
+                            res1  <- Abort.run[HttpException](req.fields.body.foreach { span =>
+                                seen1.updateAndGet(_ + new String(span.toArray, StandardCharsets.US_ASCII)).andThen(firstRead.release)
+                            })
+                            seen2 <- AtomicRef.init("")
+                            res2  <- Abort.run[HttpException](req.fields.body.foreach { span =>
+                                seen2.updateAndGet(_ + new String(span.toArray, StandardCharsets.US_ASCII)).unit
+                            })
+                            t1 <- seen1.get
+                            t2 <- seen2.get
+                            _  <- outcome.completeDiscard(Result.succeed((t1, res1, t2, res2)))
+                        yield HttpResponse.ok("done")
+                    }
+                    val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                    val outbound = Channel.Unsafe.init[Span[Byte]](16)
+                    sendRequest(inbound, head("upload", 10) + "hello")
+
+                    UnsafeServerDispatch.serve(routerOf(Seq(handler), Absent), inbound, outbound, defaultConfig)
+
+                    firstRead.await.andThen(Sync.Unsafe.defer(discard(inbound.close()))).andThen(outcome.get).map {
+                        case (t1, res1, t2, res2) =>
+                            assert(t1 == "hello", s"first read observed: $t1")
+                            assert(t2.isEmpty, s"second read must not replay bytes, observed: $t2")
+                            (res1, res2) match
+                                case (
+                                        Result.Failure(e1: HttpConnectionClosedException),
+                                        Result.Failure(e2: HttpConnectionClosedException)
+                                    ) =>
+                                    assert(e1 eq e2, "second read must report the same truncation fault")
+                                case other =>
+                                    fail(s"Expected HttpConnectionClosedException on both reads, got $other")
+                            end match
+                    }
+                }
+            }
+        }
+
+        "concurrent reads of the body never read past the declared length or corrupt a pipelined GET" in {
+            val parRoute = HttpRoute.postRaw("par").request(_.bodyStream).response(_.bodyText)
+            val par      = parRoute.handler { req =>
+                Async.zip(readText(req.fields.body), readText(req.fields.body)).map { (a, b) =>
+                    HttpResponse.ok(s"$a|$b")
+                }
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(par, hello)
+                    sendRequest(inbound, head("par", 10) + "hello")
+                    sendRequest(inbound, "world")
+                    sendRequest(inbound, "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK"), s"observed: $first")
+                        val bodyPart = first.substring(first.indexOf("\r\n\r\n") + 4)
+                        val valid    = Set("helloworld|", "|helloworld", "hello|world", "world|hello")
+                        assert(
+                            valid.contains(bodyPart),
+                            s"concurrent reads must partition the body without over-reading, observed: $bodyPart"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // A request the dispatch answers with no handler (a missing route, a wrong method) is answered inside the parser's callback, and the
