@@ -24,7 +24,7 @@ private[kyo] object DurableFileChannel:
             case Present(value) if validEncoding(value) => value
             case _ => Abort.fail(FileInvalidPathException(path.unsafe.show, FileSystemOperation.Channel))
 
-    private def validEncoding(value: String): Boolean =
+    private[kyo] def validEncoding(value: String): Boolean =
         @tailrec def loop(index: Int): Boolean =
             if index == value.length then true
             else

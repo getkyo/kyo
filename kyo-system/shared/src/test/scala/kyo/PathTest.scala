@@ -1825,7 +1825,7 @@ class PathTest extends kyo.test.Test[Any]:
                     tailFiber <- Fiber.initUnscoped(
                         Path.run(Scope.run(file.tail(50.millis).take(2).run))
                     )
-                    _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     _     <- file.appendLines(Chunk("line-a", "line-b"))
                     _     <- control.advance(50.millis)
                     lines <- tailFiber.get
@@ -1867,7 +1867,7 @@ class PathTest extends kyo.test.Test[Any]:
                     file = dir / "tail-default.txt"
                     _         <- file.mkFile
                     tailFiber <- Fiber.initUnscoped(Path.run(Scope.run(file.tail.take(2).run)))
-                    _         <- control.advance(100.millis)
+                    _         <- control.awaitPendingSleeper(100.millis) // the follower has opened the file and polled it once
                     _         <- file.appendLines(Chunk("line-x", "line-y"))
                     _         <- control.advance(100.millis)
                     lines     <- tailFiber.get
@@ -1898,7 +1898,7 @@ class PathTest extends kyo.test.Test[Any]:
                     tailFiber <- Fiber.initUnscoped(
                         Path.run(Scope.run(file.tail(50.millis, 16.bytes).take(1).run))
                     )
-                    _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     _     <- file.append(multiByteContent)
                     _     <- control.advance(50.millis)
                     lines <- tailFiber.get
@@ -1922,9 +1922,10 @@ class PathTest extends kyo.test.Test[Any]:
                     tailFiber <- Fiber.initUnscoped(
                         Path.run(Scope.run(file.tail(50.millis).take(1).run))
                     )
-                    _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     _     <- file.append("hello wor")
                     _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis)
                     _     <- file.append("ld\n")
                     _     <- control.advance(50.millis)
                     lines <- tailFiber.get
@@ -1948,9 +1949,10 @@ class PathTest extends kyo.test.Test[Any]:
                     tailFiber <- Fiber.initUnscoped(
                         Path.run(Scope.run(file.tail(50.millis).take(2).run))
                     )
-                    _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     _     <- file.append("aaa")
                     _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis)
                     _     <- file.append("bbb\nccc\n")
                     _     <- control.advance(50.millis)
                     lines <- tailFiber.get
@@ -1974,7 +1976,7 @@ class PathTest extends kyo.test.Test[Any]:
                     tailFiber <- Fiber.initUnscoped(
                         Path.run(Scope.run(file.tail(50.millis).take(1).run))
                     )
-                    _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     _     <- file.append("hello\n")
                     _     <- control.advance(50.millis)
                     lines <- tailFiber.get
@@ -2000,7 +2002,7 @@ class PathTest extends kyo.test.Test[Any]:
                     tailFiber <- Fiber.initUnscoped(
                         Path.run(Scope.run(file.tail(50.millis).take(lineCount).run))
                     )
-                    _     <- control.advance(50.millis)
+                    _     <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     _     <- file.appendLines(Chunk.from(expected))
                     _     <- control.advance(50.millis)
                     lines <- tailFiber.get
@@ -2295,7 +2297,7 @@ class PathTest extends kyo.test.Test[Any]:
                             Scope.run(file.tail(50.millis).take(2).foreach(line => lines.updateAndGet(_.append(line))))
                         )
                     )
-                    _ <- control.advance(50.millis) // let the follower open the empty file and park on its first poll
+                    _ <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     // One complete line plus text with no newline, written in a single call so that the
                     // read which produces "seen" necessarily also buffers "partial" as pending text.
                     _ <- file.write("seen\npartial")
@@ -2591,7 +2593,7 @@ class PathTest extends kyo.test.Test[Any]:
                     file = dir / "tail-deleg.txt"
                     _         <- file.mkFile
                     tailFiber <- Fiber.initUnscoped(Path.run(Scope.run(file.tail(50.millis).take(1).run)))
-                    _         <- control.advance(50.millis)
+                    _         <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
                     _         <- file.appendLines(Chunk("tail-line"))
                     _         <- control.advance(50.millis)
                     lines     <- tailFiber.get
@@ -2933,11 +2935,12 @@ class PathTest extends kyo.test.Test[Any]:
                     tailFiber <- Fiber.initUnscoped(
                         Path.run(Scope.run(file.tail(50.millis).take(1).run))
                     )
-                    _     <- control.advance(50.millis) // wake up tail's first poll (sees nothing new, initial content is skipped)
-                    _     <- file.truncate(0L)          // truncate to empty
-                    _     <- control.advance(50.millis) // wake up tail's second poll (position reset after truncation)
+                    _     <- control.awaitPendingSleeper(50.millis) // the follower has opened the file and polled it once
+                    _     <- file.truncate(0L)                      // truncate to empty
+                    _     <- control.advance(50.millis)             // wake up tail's second poll (position reset after truncation)
+                    _     <- control.awaitPendingSleeper(50.millis)
                     _     <- file.appendLines(Chunk("after-truncate"))
-                    _     <- control.advance(50.millis) // wake up tail's third poll (sees new line)
+                    _     <- control.advance(50.millis)             // wake up tail's third poll (sees new line)
                     lines <- tailFiber.get
                     _     <- dir.removeAll
                 yield assert(lines.toList == List("after-truncate"))

@@ -202,6 +202,10 @@ object Path extends PathPlatformSpecific:
       * or platform to guarantee an atomic move and otherwise fails with
       * [[FileAtomicMoveUnsupportedException]] before changing either path.
       *
+      * On Windows, a replaced target never looks absent to the `Path` operations of the same process, except that a walk can leave it
+      * out. Another process, or code that uses the file without `Path`, can rarely find it missing for a moment. No reader
+      * sees partial content.
+      *
       * This policy applies only to [[MoveOptions]].
       */
     enum Atomicity derives CanEqual:
