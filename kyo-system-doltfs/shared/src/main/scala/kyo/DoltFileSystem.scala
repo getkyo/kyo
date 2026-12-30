@@ -96,20 +96,26 @@ final class DoltFileSystem private (
     private def writing[A, S](v: A < (S & Abort[FileReadException]))(using Frame): A < (S & Abort[FileWriteException]) =
         Abort.recover[FileReadException] { case e: FileWriteException => Abort.fail(e) }(v)
 
-    /** The missing parents of `path`, outermost first, or the failure naming `subject` when an existing parent is not a
-      * directory. Only reads, so a caller can decide before it writes anything.
+    /** The missing parents of `path`, outermost first, or the failure naming an existing parent that is not a directory. Only
+      * reads, so a caller can decide before it writes anything.
       */
-    private def missingParents(subject: Path, path: Path, operation: FileSystemOperation)(using
+    private def missingParents(path: Path)(using
         Frame
-    ): Result[FileIOException, Chunk[Path]] < (Async & Abort[FileIOException]) =
+    ): Result[FileNotADirectoryException, Chunk[Path]] < (Async & Abort[FileIOException]) =
         path.parent match
             case Absent          => Result.succeed(Chunk.empty)
             case Present(parent) =>
                 store.node(parent).map {
                     case Present(node) if node.isDirectory => Result.succeed(Chunk.empty)
-                    case Present(_)                        => Result.fail(FileIOException(subject, operation, NotADirectory(parent)))
-                    case Absent                            => missingParents(subject, parent, operation).map(_.map(_.append(parent)))
+                    case Present(_)                        => Result.fail(FileNotADirectoryException(parent))
+                    case Absent                            => missingParents(parent).map(_.map(_.append(parent)))
                 }
+
+    /** The I/O failure a host reports for `subject` when `blocked` names a parent that is not a directory. */
+    private def beneathFile(subject: Path, operation: FileSystemOperation)(blocked: FileNotADirectoryException)(using
+        Frame
+    ): FileIOException =
+        FileIOException(subject, operation, NotADirectory(blocked.path))
 
     /** Creates the missing parents of `path` when `create` allows, failing as the host does: a missing parent without it
       * is not found, and an existing parent that is not a directory refuses the entry.
@@ -117,12 +123,12 @@ final class DoltFileSystem private (
     private def parents(path: Path, create: Boolean, operation: FileSystemOperation)(using
         Frame
     ): Unit < (Async & Abort[FileNotFoundException | FileIOException]) =
-        missingParents(path, path, operation).map {
+        missingParents(path).map {
             case Result.Success(missing) =>
                 if missing.isEmpty then ()
                 else if !create then Abort.fail(FileNotFoundException(missing.last))
                 else now.map(at => createDirectories(missing, at))
-            case Result.Failure(refused) => Abort.fail(refused)
+            case Result.Failure(blocked) => Abort.fail(beneathFile(path, operation)(blocked))
             case Result.Panic(error)     => Abort.panic(error)
         }
 
@@ -519,10 +525,10 @@ final class DoltFileSystem private (
                     occupied.map {
                         case Present(refused) => Result.fail(refused)
                         case Absent           =>
-                            missingParents(to, destination, operation).map {
+                            missingParents(destination).map {
                                 case Result.Success(missing) if missing.nonEmpty && !createFolders =>
                                     Result.fail(FileNotFoundException(missing.last))
-                                case other => other
+                                case planned => planned.mapFailure(beneathFile(to, operation))
                             }
                     }
                 }
@@ -558,6 +564,76 @@ final class DoltFileSystem private (
             }
         }
 
+    /** Confirms `path` is a directory. There is nothing left to flush: an entry change is a statement, committed when it
+      * returns, so it is already as durable as the engine's own commit.
+      */
+    def syncDirectory(path: Path)(using Frame): Unit < (Async & Abort[FileWriteException]) =
+        if path.parts.isEmpty then ()
+        else
+            Abort.recover[FileReadException] {
+                // Every read failure is also a write failure, so each passes through unchanged.
+                case e: FileWriteException => Abort.fail(e)
+            } {
+                resolved(path).map { target =>
+                    store.node(target).map {
+                        case Present(node) if node.isDirectory => ()
+                        case Present(_)                        => Abort.fail(FileNotADirectoryException(path))
+                        case Absent                            =>
+                            underFile(target).map { blocked =>
+                                if blocked then Abort.fail(FileNotADirectoryException(path)) else Abort.fail(FileNotFoundException(path))
+                            }
+                    }
+                }
+            }
+
+    /** Whether the nearest existing ancestor of an absent `path` is something other than a directory. */
+    private def underFile(path: Path)(using Frame): Boolean < (Async & Abort[FileIOException]) =
+        path.parent match
+            case Absent          => false
+            case Present(parent) =>
+                store.node(parent).map {
+                    case Present(node) => !node.isDirectory
+                    case Absent        => underFile(parent)
+                }
+
+    /** Replaces `target` with `bytes` in one transaction, creating missing parent directories in it too. A reader, a failure,
+      * or a crash observes the previous entry or the new one, never a partial file: the transaction provides what the host's
+      * synchronized temporary and atomic rename provide, so no temporary entry is ever created. A link at `target` fails
+      * the replacement, as it does on the host, rather than being followed or replaced.
+      *
+      * Every check runs before the first write and reports its failure as a value, so the transaction never ends on a failure
+      * of its own: the pool discards a session that one crossed, and over an in-memory database that discards the database.
+      */
+    def durableReplace(target: Path, bytes: Span[Byte])(using
+        Frame
+    ): Unit < (Async & Abort[FileReadException | FileWriteException | FileStructureException]) =
+        drained {
+            entry(target).map { placed =>
+                store.atomically(target, FileSystemOperation.Write) {
+                    missingParents(placed).map {
+                        case Result.Success(missing) =>
+                            store.node(placed).map {
+                                case Present(node) if node.isDirectory => Result.fail(FileIsADirectoryException(target))
+                                case Present(node) if node.isSymlink   =>
+                                    Result.fail(FileIOException(
+                                        target,
+                                        FileSystemOperation.Channel,
+                                        new java.io.IOException(s"Durable replacement needs an absent target or a regular file: $target")
+                                    ))
+                                case _ =>
+                                    now.map { at =>
+                                        createDirectories(missing, at)
+                                            .andThen(store.putNode(DoltVfsNode(placed, Kind.File, Absent, bytes.size.toLong, at)))
+                                            .andThen(store.writeAll(placed, bytes, at))
+                                            .andThen(Result.unit)
+                                    }
+                            }
+                        case Result.Failure(blocked) => Result.fail(blocked)
+                    }
+                }.map(Abort.get(_))
+            }
+        }
+
     // --- Temporaries ---
 
     def tempDir(prefix: String)(using Frame): Path.TempDirHandle < (Async & Abort[FileStructureException]) =
@@ -571,6 +647,14 @@ final class DoltFileSystem private (
             Abort.recover[FileWriteException](e => Abort.fail(FileIOException(path, FileSystemOperation.Create, e)))(mkFile(path))
                 .andThen(Sync.Unsafe.defer(new DoltTempFileHandle(path, pendingRemovals)))
         }
+
+    private[kyo] def tempFileHandle(temporary: Path)(using Frame): Path.TempFileHandle =
+        new DoltTempFileHandle(temporary, pendingRemovals)
+
+    private[kyo] def siblingTemporary(target: Path, onAcquire: Path.TempFileHandle => Unit)(using
+        Frame
+    ): Path.TempFileHandle < (Async & Abort[FileWriteException | FileStructureException]) =
+        FileSystem.siblingTemporary[Async](this, target, onAcquire)
 
     /** A fresh temporary name under a fixed root. The counter is what keeps two calls with the same prefix distinct;
       * without it the first handle's removal destroys the second caller's directory.
@@ -605,6 +689,44 @@ final class DoltFileSystem private (
             openReadWriteChannel(path, open)
         }
 
+    /** Acquires a write channel and hands its close handle to `onAcquire`. Creating the entry is a statement, so creation
+      * and hand-off run uninterruptibly: an entry that exists always reaches its owner, which cleans it at once when the
+      * operation that asked for it has already ended. Missing parents are created, but never beneath a regular file.
+      * `preservePermissionsFrom` is ignored, since an entry here carries no access controls to preserve.
+      */
+    private[kyo] def openWriteChannelUnscoped(
+        path: Path,
+        open: FileSystem.WriteOpen,
+        onAcquire: Path.ChannelCloseHandle => Unit,
+        preservePermissionsFrom: Maybe[Path] = Absent
+    )(using
+        Frame
+    ): (Path.WriteChannel[Async], () => Unit < (Sync & Async), Path.ChannelCloseHandle) <
+        (Async & Abort[FileWriteException | FileStructureException]) =
+        Async.uninterruptible[
+            FileWriteException | FileStructureException,
+            (
+                Path.WriteChannel[Async],
+                () => Unit < (Sync & Async),
+                Path.ChannelCloseHandle
+            ),
+            Any
+        ] {
+            Abort.recover[FileReadException] {
+                // Every read failure is also a write failure, so each passes through unchanged.
+                case e: FileWriteException => Abort.fail(e)
+            } {
+                openChannel(path, open)
+            }.map { channel =>
+                Sync.Unsafe.defer {
+                    val close = new Path.ChannelCloseHandle:
+                        def close()(using AllowUnsafe): Unit = channel.closeNow()
+                    onAcquire(close)
+                    (channel, () => channel.close, close)
+                }
+            }
+        }
+
     def openReadWriteChannel(path: Path, open: FileSystem.WriteOpen)(using
         Frame
     ): Path.ReadWriteChannel[Async] < (Async & Scope & Abort[FileReadException | FileWriteException | FileStructureException]) =
@@ -617,6 +739,14 @@ final class DoltFileSystem private (
     ): (Path.ReadWriteChannel[Async], () => Unit < (Sync & Async)) < (
         Async & Abort[FileReadException | FileWriteException | FileStructureException]
     ) =
+        openChannel(path, open).map(channel => (channel, () => channel.close))
+
+    /** Opens a channel on `path`, creating it and its missing parents per `open`. A parent that is not a directory refuses the
+      * creation with [[FileNotADirectoryException]] naming `path`, as a host channel does.
+      */
+    private def openChannel(path: Path, open: FileSystem.WriteOpen)(using
+        Frame
+    ): DoltChannel < (Async & Abort[FileReadException | FileWriteException | FileStructureException]) =
         drained {
             // Create-new refuses a link at the path, as an exclusive host open does; every other open follows it.
             val opened = if open == FileSystem.WriteOpen.CreateNew then entry(path) else resolved(path)
@@ -629,21 +759,22 @@ final class DoltFileSystem private (
                             case (_, Present(node)) if node.isDirectory       => Abort.fail(FileIsADirectoryException(path))
                             case (_, Present(_))                              => Kyo.lift(())
                             case _                                            =>
-                                parents(target, create = true, FileSystemOperation.Channel).andThen {
-                                    now.map { at =>
-                                        store.insertNode(DoltVfsNode(target, Kind.File, Absent, 0L, at)).map { won =>
-                                            if won then store.writeAll(target, Span.empty[Byte], at)
-                                            // Another opener created it first: only create-new must refuse an existing file.
-                                            else if open == FileSystem.WriteOpen.CreateNew then Abort.fail(FileAlreadyExistsException(path))
-                                            else ()
+                                missingParents(target).map { planned =>
+                                    Abort.get(planned.mapFailure(_ => FileNotADirectoryException(path))).map { missing =>
+                                        now.map { at =>
+                                            createDirectories(missing, at)
+                                                .andThen(store.insertNode(DoltVfsNode(target, Kind.File, Absent, 0L, at)))
+                                                .map { won =>
+                                                    if won then store.writeAll(target, Span.empty[Byte], at)
+                                                    // Another opener created it first: only create-new must refuse an existing file.
+                                                    else if open == FileSystem.WriteOpen.CreateNew then
+                                                        Abort.fail(FileAlreadyExistsException(path))
+                                                    else ()
+                                                }
                                         }
                                     }
                                 }
-                    prepared.andThen {
-                        Sync.Unsafe.defer(new DoltChannel(target, store, AtomicBoolean.Unsafe.init(true))).map { channel =>
-                            (channel, () => channel.close)
-                        }
-                    }
+                    prepared.andThen(Sync.Unsafe.defer(new DoltChannel(target, store, AtomicBoolean.Unsafe.init(true))))
                 }
             }
         }
