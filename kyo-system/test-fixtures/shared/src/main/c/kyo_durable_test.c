@@ -221,7 +221,10 @@ EXPORT int kyo_permissions_test_private_access(const char *path) {
             ACE_HEADER *header = (ACE_HEADER *)entry;
             if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
                 ACCESS_ALLOWED_ACE *allow = (ACCESS_ALLOWED_ACE *)entry;
-                if (!EqualSid(&allow->SidStart, user->User.Sid)) result = 0;
+                /* The owner may be a group, as for an elevated process. Rights that cannot reach the content or
+                   change who can are no exposure. */
+                DWORD harmless = DELETE | READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+                if ((allow->Mask & ~harmless) != 0 && !EqualSid(&allow->SidStart, user->User.Sid)) result = 0;
             } else if (header->AceType != ACCESS_DENIED_ACE_TYPE) result = 0;
         }
     }

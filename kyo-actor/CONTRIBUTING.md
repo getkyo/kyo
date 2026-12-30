@@ -179,6 +179,22 @@ Model expected per-request errors in `Resp` (for example `Result[E, Resp]`). A h
 
 ---
 
+## Dead letters
+
+`Actor.run(capacity, deadLetters)` routes the messages left in the mailbox to `deadLetters` when the actor ends. Four paths can close the mailbox: `Actor.close`, `Actor.closeDiscard`, the consumer fiber's `Sync.ensure`, and the enclosing `Scope`. `Channel.close` hands the backlog to exactly one of them, so all four go through `Actor.DeadLetterMailbox`, and whichever wins routes the backlog once.
+
+An actor without a destination has no `DeadLetterMailbox`: it creates its mailbox with `Channel.init` and closes that channel directly.
+
+### Invariants a contributor must preserve
+
+- With a destination, never close the mailbox channel directly, and never create it with `Channel.init`: that registers a finalizer of its own, which drops the backlog when it wins.
+- Route with `trySend`, never `send`. The consumer fiber's finalizer is `Sync`, and a destination that is full must not hold up a shutdown.
+- Keep a `Sync.ensure` outside `Scope.run` in the consumer, with or without a destination. An interrupt can end the fiber before `Scope.run` reaches the behavior, and the inner `Sync.ensure` is not installed yet at that point. Do not close the mailbox from `onComplete` instead: a caller's own callback can run first and still send.
+- Route under the context captured when the actor was created. The routing is evaluated on a stack of its own, where a `Local` would otherwise read as its default.
+- Keep the routing state inside `DeadLetterMailbox`, so an actor without a destination allocates none of it.
+
+---
+
 ## Publish/subscribe
 
 ### Hub bridge: pull-based (`Subject.init(hub)` + `Actor.subscribe`)
@@ -258,6 +274,8 @@ Tests run on JVM, Scala.js, and Scala Native from the shared test tree. Never mo
 - `AtomicBoolean.Unsafe.init(false)` at construction.
 - In `terminate`: `terminated.set(true)`, then `completeDiscard(...)` on each swept reply.
 - In `awaitReply` (the `register` step): `terminated.get()` to detect the add-after-termination race, then `completeDiscard(...)` to self-fail when it fires.
+
+`DeadLetterMailbox.closeAndRoute` is another site: it closes the channel and registers the routing of its backlog in one step, so an interrupt cannot separate them.
 
 Each is marked with a `// Unsafe:` comment explaining which safe-tier contract it bridges. Every new unsafe site in this module must follow the same convention.
 
