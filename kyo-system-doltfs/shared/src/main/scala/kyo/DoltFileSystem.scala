@@ -60,8 +60,8 @@ final class DoltFileSystem private (
       * [[LinkDepth]]: a link pointing at itself is representable, and without the bound reading one hangs instead of
       * failing.
       */
-    private def resolved(path: Path)(using Frame): Path < (Async & Abort[FileReadException]) =
-        def loop(current: Path, depth: Int): Path < (Async & Abort[FileReadException]) =
+    private def resolved(path: Path)(using Frame): Path < (Async & Abort[FileIOException]) =
+        def loop(current: Path, depth: Int): Path < (Async & Abort[FileIOException]) =
             if depth > LinkDepth then Abort.fail(FileIOException(path, FileSystemOperation.RealPath, TooManyLinks(path)))
             else
                 store.node(current).map {
@@ -84,17 +84,13 @@ final class DoltFileSystem private (
     /** `path` with the links in its parent followed, but not a link at `path` itself: the entry an operation on `path`
       * acts on. Creating, removing, moving, and linking act on that entry, as they do on a host.
       */
-    private def entry(path: Path)(using Frame): Path < (Async & Abort[FileReadException]) =
+    private def entry(path: Path)(using Frame): Path < (Async & Abort[FileIOException]) =
         path.parent match
             case Absent          => path
             case Present(parent) =>
                 resolved(parent).map { resolvedParent =>
                     if resolvedParent == parent then path else path.name.fold(resolvedParent)(resolvedParent / _)
                 }
-
-    /** Every read failure is also a write failure, so a lookup's failure passes through a write unchanged. */
-    private def writing[A, S](v: A < (S & Abort[FileReadException]))(using Frame): A < (S & Abort[FileWriteException]) =
-        Abort.recover[FileReadException] { case e: FileWriteException => Abort.fail(e) }(v)
 
     /** The missing parents of `path`, outermost first, or the failure naming an existing parent that is not a directory. Only
       * reads, so a caller can decide before it writes anything.
@@ -164,15 +160,10 @@ final class DoltFileSystem private (
     def realPath(path: Path)(using
         Frame
     ): Path < (Async & Abort[FileInvalidPathException | FileNotFoundException | FileAccessDeniedException | FileIOException]) =
-        Abort.recover[FileReadException] {
-            case e: (FileInvalidPathException | FileNotFoundException | FileAccessDeniedException | FileIOException) => Abort.fail(e)
-            case e => Abort.fail(FileIOException(path, FileSystemOperation.RealPath, e))
-        } {
-            resolved(path).map { target =>
-                store.node(target).map {
-                    case Present(_) => target
-                    case Absent     => Abort.fail(FileNotFoundException(path))
-                }
+        resolved(path).map { target =>
+            store.node(target).map {
+                case Present(_) => target
+                case Absent     => Abort.fail(FileNotFoundException(path))
             }
         }
 
@@ -256,7 +247,7 @@ final class DoltFileSystem private (
         Frame
     ): Unit < (Async & Abort[FileWriteException]) =
         drained {
-            writing(resolved(path)).map { target =>
+            resolved(path).map { target =>
                 parents(target, options.createFolders, FileSystemOperation.Write).andThen {
                     now.map { at =>
                         store.node(target).map { existing =>
@@ -384,7 +375,7 @@ final class DoltFileSystem private (
 
     def mkFile(path: Path)(using Frame): Unit < (Async & Abort[FileWriteException | FileStructureException]) =
         drained {
-            writing(entry(path)).map { file =>
+            entry(path).map { file =>
                 created(path, file, DoltVfsNode(file, Kind.File, Absent, 0L, _), FileSystemOperation.Create)
             }
         }
@@ -394,7 +385,7 @@ final class DoltFileSystem private (
       */
     def symlink(link: Path, target: Path)(using Frame): Unit < (Async & Abort[FileWriteException | FileStructureException]) =
         drained {
-            writing(entry(link)).map { placed =>
+            entry(link).map { placed =>
                 created(
                     link,
                     placed,
@@ -570,19 +561,14 @@ final class DoltFileSystem private (
     def syncDirectory(path: Path)(using Frame): Unit < (Async & Abort[FileWriteException]) =
         if path.parts.isEmpty then ()
         else
-            Abort.recover[FileReadException] {
-                // Every read failure is also a write failure, so each passes through unchanged.
-                case e: FileWriteException => Abort.fail(e)
-            } {
-                resolved(path).map { target =>
-                    store.node(target).map {
-                        case Present(node) if node.isDirectory => ()
-                        case Present(_)                        => Abort.fail(FileNotADirectoryException(path))
-                        case Absent                            =>
-                            underFile(target).map { blocked =>
-                                if blocked then Abort.fail(FileNotADirectoryException(path)) else Abort.fail(FileNotFoundException(path))
-                            }
-                    }
+            resolved(path).map { target =>
+                store.node(target).map {
+                    case Present(node) if node.isDirectory => ()
+                    case Present(_)                        => Abort.fail(FileNotADirectoryException(path))
+                    case Absent                            =>
+                        underFile(target).map { blocked =>
+                            if blocked then Abort.fail(FileNotADirectoryException(path)) else Abort.fail(FileNotFoundException(path))
+                        }
                 }
             }
 
@@ -712,12 +698,7 @@ final class DoltFileSystem private (
             ),
             Any
         ] {
-            Abort.recover[FileReadException] {
-                // Every read failure is also a write failure, so each passes through unchanged.
-                case e: FileWriteException => Abort.fail(e)
-            } {
-                openChannel(path, open)
-            }.map { channel =>
+            openChannel(path, open).map { channel =>
                 Sync.Unsafe.defer {
                     val close = new Path.ChannelCloseHandle:
                         def close()(using AllowUnsafe): Unit = channel.closeNow()
@@ -746,7 +727,7 @@ final class DoltFileSystem private (
       */
     private def openChannel(path: Path, open: FileSystem.WriteOpen)(using
         Frame
-    ): DoltChannel < (Async & Abort[FileReadException | FileWriteException | FileStructureException]) =
+    ): DoltChannel < (Async & Abort[FileWriteException | FileStructureException]) =
         drained {
             // Create-new refuses a link at the path, as an exclusive host open does; every other open follows it.
             val opened = if open == FileSystem.WriteOpen.CreateNew then entry(path) else resolved(path)
