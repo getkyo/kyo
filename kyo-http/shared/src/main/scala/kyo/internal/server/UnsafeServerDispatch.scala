@@ -1266,7 +1266,12 @@ private[kyo] object UnsafeServerDispatch:
                         Abort.run[Closed](
                             inbound.poll.map {
                                 case Present(span) => span
-                                case Absent        => Sync.Unsafe.defer(streamCtx.awaitPeer()).andThen(inbound.take)
+                                case Absent        =>
+                                    // Unsafe: announces the wait for the idle timer and clears it on return or interruption so a
+                                    // handler that cancels a body read and keeps working is not closed as a silent peer.
+                                    Sync.ensure(Sync.Unsafe.defer(streamCtx.stopAwaitingPeer()))(
+                                        Sync.Unsafe.defer(streamCtx.awaitPeer()).andThen(inbound.take)
+                                    )
                             }
                         ).map {
                             case Result.Success(span) =>

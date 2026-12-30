@@ -49,6 +49,7 @@ final private[kyo] class Http1StreamContext(
         _leftover.set(Span.empty[Byte])
         _mustCloseConnection = false
         _announceClose = !req.isKeepAlive
+        _awaitingPeer = false
         _phase =
             if req.bodyBeyond(body.size) then Http1StreamContext.ReadPhase.BodyPending
             else Http1StreamContext.ReadPhase.Handling
@@ -83,10 +84,14 @@ final private[kyo] class Http1StreamContext(
 
     def bodyProgress: Long = _bodyProgress
 
-    /** Marks the body reader as about to suspend on the connection; the next read that returns clears it. A reader parked elsewhere (on
-      * its own output, on the handler) is not waiting for the peer, and the idle timer must not read its silence as the peer's.
+    /** Marks the body reader as about to suspend on the connection; cleared when the read returns or is interrupted. A reader parked
+      * elsewhere (on its own output, on the handler) is not waiting for the peer, and the idle timer must not read its silence as the
+      * peer's.
       */
     def awaitPeer(): Unit = _awaitingPeer = true
+
+    /** Clears the awaiting-peer mark once a body read finishes or is interrupted. */
+    def stopAwaitingPeer(): Unit = _awaitingPeer = false
 
     def awaitingPeer: Boolean = _awaitingPeer
 

@@ -3875,6 +3875,52 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                 }
             }
         }
+
+        "interrupting a body read clears awaitingPeer so the idle timer does not close the connection during handler work" in {
+            Latch.init(1).map { cancelRead =>
+                Latch.init(1).map { readCancelled =>
+                    Latch.init(1).map { workDone =>
+                        val route   = HttpRoute.postRaw("race").request(_.bodyStream).response(_.bodyText)
+                        val handler = route.handler { req =>
+                            for
+                                _ <- Fiber.initUnscoped(Abort.run[HttpException](req.fields.body.run)).map { reader =>
+                                    cancelRead.await.andThen(reader.interrupt).andThen(reader.getResult.unit).andThen(readCancelled.release)
+                                }
+                                _    <- workDone.await
+                                rest <- Abort.run[HttpException](readText(req.fields.body))
+                            yield HttpResponse.ok(s"rest:${rest.getOrElse("failed")}")
+                        }
+                        val idleTimeout = 200.millis
+                        Clock.withTimeControl { tc =>
+                            Clock.use { clock =>
+                                val (inbound, outbound, _) = serveWith(defaultConfig.idleTimeout(idleTimeout), clock)(handler)
+                                sendRequest(inbound, head("race", 10) + "hello")
+                                pollUntil(inbound.pendingTakes().contains(1)).map { parked =>
+                                    assert(parked, "the body read must park on inbound waiting for the rest of the body")
+                                    cancelRead.release.andThen(readCancelled.await).andThen {
+                                        tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                            assert(
+                                                !inbound.closed(),
+                                                "the idle timer must not close the connection while the handler is not awaiting the peer"
+                                            )
+                                            sendRequest(inbound, "world")
+                                            workDone.release.andThen {
+                                                collectResponse(outbound).map { response =>
+                                                    assert(
+                                                        response.startsWith("HTTP/1.1 200 OK") && response.endsWith("\r\n\r\nrest:world"),
+                                                        s"observed: $response"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     "mixed streaming and buffered routes on the same path node" - {
