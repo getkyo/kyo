@@ -315,6 +315,8 @@ static DWORD kyo_windows_security_restore(kyo_windows_durable *state) {
     return error;
 }
 
+/* Grants the owner deletion and no access to the content. Node opens a file it
+   deletes with SYNCHRONIZE, which the parent directory's rights do not cover. */
 static DWORD kyo_windows_cleanup_acl(kyo_windows_durable *state, PSID owner) {
     DWORD size = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
                  GetLengthSid(owner);
@@ -323,7 +325,8 @@ static DWORD kyo_windows_cleanup_acl(kyo_windows_durable *state, PSID owner) {
         return ERROR_NOT_ENOUGH_MEMORY;
     if (!InitializeAcl(state->cleanup_acl, size, ACL_REVISION) ||
         !AddAccessAllowedAceEx(state->cleanup_acl, ACL_REVISION, 0,
-                              DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                              DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL |
+                                  SYNCHRONIZE,
                               owner))
         return GetLastError();
     return ERROR_SUCCESS;
@@ -648,6 +651,13 @@ KYO_DURABLE_EXPORT int64_t kyo_durable_open(const char *target,
             error = ERROR_NOT_SUPPORTED;
         if (error == ERROR_SUCCESS)
             error = kyo_windows_cleanup_acl(state, staging.owner);
+        /* Replaces the empty DACL, so that the temporary can be deleted when the
+           replacement stops before the final permissions are applied. */
+        if (error == ERROR_SUCCESS)
+            error = SetSecurityInfo(state->file, SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION |
+                                        PROTECTED_DACL_SECURITY_INFORMATION,
+                                    NULL, NULL, state->cleanup_acl, NULL);
         kyo_windows_security_free(&staging);
         if (error != ERROR_SUCCESS)
             goto failed;
