@@ -1359,7 +1359,7 @@ private[kyo] object UnsafeServerDispatch:
         end if
     end closeAfterDrain
 
-    /** Whether `error` is the very fault the request body's decode recorded, which a handler that read the body to its end settles with. */
+    /** Whether `error` is the very fault the request body's reader recorded, which a handler that read the body to its end settles with. */
     private def isBodyFault(bodyFault: Maybe[AtomicRef[Maybe[Throwable]]], error: Any)(using Frame): Boolean < Sync =
         bodyFault match
             case Present(fault) =>
