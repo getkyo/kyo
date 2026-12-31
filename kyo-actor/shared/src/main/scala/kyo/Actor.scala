@@ -145,6 +145,9 @@ sealed abstract class Actor[+E, A, B](
       * The returned messages are complete: a send that was accepted is among them, and one that was refused never reached the mailbox.
       * Delivering that guarantee costs a suspension, because a send that began before this close can still be committing when it runs.
       *
+      * An actor started with a `deadLetters` subject also routes the returned messages there. That routing does not depend on this caller
+      * receiving them: an interrupt that discards the returned messages leaves the routed ones in place.
+      *
       * @return
       *   A Maybe containing a sequence of any messages that were in the mailbox if the close is successful
       */
@@ -152,7 +155,8 @@ sealed abstract class Actor[+E, A, B](
 
     /** Closes the actor's mailbox, discarding any messages that were queued but not yet processed.
       *
-      * The `Sync`-only counterpart to `close`, for callers that do not read the unprocessed messages.
+      * The `Sync`-only counterpart to `close`, for callers that do not read the unprocessed messages. An actor started with a `deadLetters`
+      * subject still routes them there.
       */
     def closeDiscard(using Frame): Unit < Sync
 
@@ -239,6 +243,77 @@ object Actor:
             register.andThen(send).andThen(awaited)
         end awaitReply
     end PendingReplies
+
+    /** The mailbox of an actor started with a dead-letter destination: the channel plus the routing of the messages still queued in it when
+      * it closes.
+      *
+      * Several paths can close a mailbox: `Actor.close`, `Actor.closeDiscard`, the end of the consumer fiber, and the enclosing scope. The
+      * channel hands its backlog to exactly one of them, so every path closes through this class and whichever wins routes the backlog,
+      * once. An actor without a destination has no instance of this class and uses its channel directly.
+      *
+      * @param channel
+      *   The channel holding the queued messages. Only the actor's consumer fiber takes from it
+      * @param route
+      *   Offers the messages left in the channel when it closes to the destination
+      * @param routed
+      *   Completed once the backlog has been offered
+      */
+    final private class DeadLetterMailbox[A](val channel: Channel[A], route: Seq[A] => Unit < Sync, routed: Promise[Unit, Any]):
+
+        def close(using Frame): Maybe[Seq[A]] < Async =
+            closeAndRoute.map(_.get)
+
+        def closeDiscard(using Frame): Unit < Sync =
+            closeAndRoute.unit
+
+        /** Closes the mailbox and waits until its backlog has been routed, also when another path closed it first. */
+        def release(using Frame): Unit < Async =
+            closeAndRoute.andThen(routed.get)
+
+        private def closeAndRoute(using Frame): Fiber[Maybe[Seq[A]], Any] < Sync =
+            // Unsafe: the close and the registration of the routing share one step, so an interrupt cannot land between them and drop the
+            // backlog. `uninterruptible` keeps an interrupted `close` caller from failing the promise the channel delivers the backlog to.
+            Sync.Unsafe.defer {
+                channel.unsafe.close().uninterruptible().map { backlog =>
+                    // Ensured, so that `release` cannot wait forever on a routing that failed.
+                    backlog.foreach(messages => Sync.Unsafe.evalOrThrow(Sync.ensure(routed.completeUnitDiscard)(route(messages))))
+                    backlog
+                }.safe
+            }
+    end DeadLetterMailbox
+
+    private object DeadLetterMailbox:
+
+        /** Creates a mailbox that routes its backlog to `deadLetters` under the context regions live here.
+          *
+          * The routing runs wherever the channel hands over its backlog: a finalizer, or whichever fiber completes the close. The kernel
+          * evaluates both on a stack of their own, so a `Local` bound around the actor would read as its default there. The context is
+          * captured once, at creation, as `Scope.Finalizer.init` does for its drain.
+          */
+        def init[A](capacity: Int, deadLetters: Subject[A])(using Frame): DeadLetterMailbox[A] < (Scope & Sync) =
+            val crossing = summon[Isolate[Any, Sync, Any]].crossing
+            crossing.capture { context =>
+                // Released through this class rather than through Channel.init's own finalizer, which would drop the backlog if it closed the
+                // channel first.
+                Scope.acquireRelease {
+                    for
+                        channel <- Channel.initUnscoped[A](capacity, Access.MultiProducerSingleConsumer)
+                        routed  <- Promise.init[Unit, Any]
+                    yield new DeadLetterMailbox[A](channel, messages => crossing.run(context, offerAll(deadLetters, messages)), routed)
+                }(_.release)
+            }
+        end init
+
+        /** Offers each message with `trySend`, so routing is a `Sync` step that a finalizer can run and that a full destination cannot stall.
+          */
+        private def offerAll[A](deadLetters: Subject[A], messages: Seq[A])(using Frame): Unit < Sync =
+            Kyo.foreachDiscard(messages) { message =>
+                Abort.run[Closed](Sync.defer(deadLetters.trySend(message))).map {
+                    case Result.Panic(ex) => Log.error("Actor dead letter delivery failed", ex)
+                    case _                => Kyo.unit // Best effort: a full or closed destination does not receive the message
+                }
+            }
+    end DeadLetterMailbox
 
     /** Default mailbox capacity for actors.
       *
@@ -718,7 +793,9 @@ object Actor:
       * Messages are processed sequentially in FIFO order, with the behavior having full control over when to receive the next message
       * through polling.
       *
-      * @param b
+      * @param capacity
+      *   The maximum number of messages queued in the mailbox before `send` suspends its caller
+      * @param behavior
       *   The behavior defining how messages are processed
       * @tparam E
       *   The type of errors that can occur
@@ -740,10 +817,66 @@ object Actor:
         Tag[Subject[A]],
         Frame
     ): Actor[E, A, B] < (Scope & Async & S) =
+        run(capacity, Subject.noop[A])(behavior)
+
+    /** Creates and starts a new actor that routes the messages it leaves unprocessed to another subject.
+      *
+      * Messages are processed as described in `run(capacity)(behavior)`.
+      *
+      * Messages still queued when the actor ends are routed to `deadLetters`, in the order they were queued, however it ends: a close, a
+      * result produced before the mailbox is empty, a failure of type E, a panic, an interrupt, or the end of the enclosing scope. Two kinds
+      * of message are not routed: the one the actor had already taken from its mailbox, and one sent after the mailbox closed, which fails
+      * its sender with `Closed`.
+      *
+      * Routing is best effort and never waits. Each message is offered with `trySend`, so a destination that is full or closed does not
+      * receive it. Use a destination with room for the whole backlog, such as an unbounded queue, when every message matters.
+      *
+      * @param capacity
+      *   The maximum number of messages queued in the mailbox before `send` suspends its caller
+      * @param deadLetters
+      *   Receives the messages left unprocessed when the actor ends. `Subject.noop` routes nothing
+      * @param behavior
+      *   The behavior defining how messages are processed
+      * @tparam E
+      *   The type of errors that can occur
+      * @tparam A
+      *   The type of messages accepted
+      * @tparam B
+      *   The type of result produced
+      * @tparam S
+      *   Additional context effects required by the behavior
+      * @return
+      *   A new Actor instance in an async effect
+      */
+    // The `Isolate` clause follows the parameters rather than leading them as in the overloads above: with both leading, the compiler
+    // resolves `run(capacity, deadLetters)` to `run(behavior)` by adapting the two arguments into a tuple.
+    def run[E, A: Tag, B, S](capacity: Int, deadLetters: Subject[A])(
+        using Isolate[S, Sync, Any]
+    )(behavior: B < (Context[A] & Abort[E] & S))(
+        using
+        Tag[Poll[A]],
+        Tag[Emit[A]],
+        Tag[Subject[A]],
+        Frame
+    ): Actor[E, A, B] < (Scope & Async & S) =
+        // Create a bounded channel to serve as the actor's mailbox. Only an actor with a destination pays for the routing state.
+        if deadLetters eq Subject.noop[A] then
+            Channel.init[A](capacity, Access.MultiProducerSingleConsumer).map(start(_, Absent)(behavior))
+        else
+            DeadLetterMailbox.init(capacity, deadLetters).map(routing => start(routing.channel, Present(routing))(behavior))
+
+    /** Starts the consumer of an already created mailbox. Every close goes through `routing` when there is one. */
+    private def start[E, A: Tag, B, S](mailbox: Channel[A], routing: Maybe[DeadLetterMailbox[A]])(
+        using Isolate[S, Sync, Any]
+    )(behavior: B < (Context[A] & Abort[E] & S))(
+        using
+        Tag[Poll[A]],
+        Tag[Emit[A]],
+        Tag[Subject[A]],
+        Frame
+    ): Actor[E, A, B] < (Scope & Async & S) =
+        def closeMailbox(using Frame): Unit < Sync = routing.fold(mailbox.closeDiscard)(_.closeDiscard)
         for
-            mailbox <-
-                // Create a bounded channel to serve as the actor's mailbox
-                Channel.init[A](capacity, Access.MultiProducerSingleConsumer)
             pending <-
                 // Per-actor registry of in-flight ask reply promises; entries are removed as each ask resolves
                 // so the set is bounded by concurrent in-flight asks, never by the actor's lifetime. Suspended
@@ -779,18 +912,23 @@ object Actor:
                             }
                     }
                 }.handle(
-                    Sync.ensure(mailbox.closeDiscard), // Ensure mailbox cleanup by closing it when the actor completes or fails
-                    Env.run(_subject), // Provide the actor's Subject to the environment so it can be accessed via Actor.self
-                    Scope.run,         // Close used resources
-                    Fiber.init         // Start the actor's processing loop in an async context
+                    Sync.ensure(closeMailbox), // Close the mailbox when the behavior ends, ahead of the resources it used
+                    Env.run(_subject),         // Provide the actor's Subject to the environment so it can be accessed via Actor.self
+                    Scope.run,                 // Close used resources
+                    // Outermost, so a fiber interrupted before `Scope.run` reaches the behavior still closes its mailbox, and does so before
+                    // it completes
+                    Sync.ensure(closeMailbox),
+                    Fiber.init // Start the actor's processing loop in an async context
                 )
             _ <-
                 // Single termination hook (installed once, not per ask): sweep the pending registry so every
                 // outstanding ask completes when the actor's consumer fiber ends.
                 _consumer.onComplete(_ => Sync.Unsafe.defer(pending.terminate))
         yield new Actor[E, A, B](_subject, _consumer, pending):
-            def close(using Frame)        = mailbox.close
-            def closeDiscard(using Frame) = mailbox.closeDiscard
+            def close(using Frame)        = routing.fold(mailbox.close)(_.close)
+            def closeDiscard(using Frame) = closeMailbox
+        end for
+    end start
 
     /** Interface for sending messages to a recipient.
       *

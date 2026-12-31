@@ -7,6 +7,7 @@ import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.NotDirectoryException
+import kyo.AllowUnsafe
 import kyo.Path
 import scalanative.libc
 import scalanative.libc.LibcExt.strError
@@ -31,7 +32,9 @@ import scalanative.windows.WinBaseApiExt.*
 
 private[kyo] object NioAtomicMovePlatform:
 
-    private[kyo] def move(source: java.nio.file.Path, target: java.nio.file.Path, replace: Path.Replace): Unit =
+    private[kyo] def move(source: java.nio.file.Path, target: java.nio.file.Path, replace: Path.Replace)(using
+        AllowUnsafe
+    ): Unit =
         if Files.exists(target.toAbsolutePath) && replace == Path.Replace.Never then
             throw FileAlreadyExistsException(target.toString)
 
@@ -49,7 +52,11 @@ private[kyo] object NioAtomicMovePlatform:
                 if !moved then
                     val error = GetLastError()
                     if isAtomicMoveUnsupportedWindowsError(error) then throw NioAtomicMoveUnsupportedException()
-                    else if error != ErrorCodes.ERROR_SUCCESS then throw windowsException(target.toString, error)
+                    else if error != ErrorCodes.ERROR_SUCCESS then
+                        val replaced = error == ErrorCodes.ERROR_ACCESS_DENIED && replace == Path.Replace.Existing &&
+                            WindowsOpenReplace.replace(sourceAbsolute, targetAbsolute)
+                        if !replaced then throw windowsException(target.toString, error)
+                    end if
                 end if
             else
                 val moved = libc.stdio.rename(toCString(sourceAbsolute), toCString(targetAbsolute))

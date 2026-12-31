@@ -12,33 +12,13 @@ class PathPlatformSpecificJvmTest extends kyo.test.Test[Any]:
 
     private val path = new NioPathUnsafe(java.nio.file.Path.of("classification-test"))
 
-    private def catchRead(exception: IOException): Result[FileReadException, Any] =
-        val method = classOf[NioPathUnsafe].getDeclaredMethod("catchRead", classOf[Function0[?]], classOf[String])
-        method.setAccessible(true)
-        val expression: Function0[Any] = () => throw exception
-        method.invoke(path, expression, Frame.internal).asInstanceOf[Result[FileReadException, Any]]
-    end catchRead
+    // Unsafe: calls the boundary helpers directly, below the operations that normally reach them.
+    import AllowUnsafe.embrace.danger
 
-    private def catchWrite(exception: IOException): Result[FileWriteException, Any] =
-        val method = classOf[NioPathUnsafe].getDeclaredMethod("catchWrite", classOf[Function0[?]], classOf[String])
-        method.setAccessible(true)
-        val expression: Function0[Any] = () => throw exception
-        method.invoke(path, expression, Frame.internal).asInstanceOf[Result[FileWriteException, Any]]
-    end catchWrite
-
+    private def catchRead(exception: IOException): Result[FileReadException, Any]           = path.catchRead(throw exception)
+    private def catchWrite(exception: IOException): Result[FileWriteException, Any]         = path.catchWrite(throw exception)
     private def catchStructure(exception: IOException): Result[FileStructureException, Any] =
-        val method = classOf[NioPathUnsafe].getDeclaredMethod(
-            "catchFs",
-            classOf[FileSystemOperation],
-            classOf[Function0[?]],
-            classOf[String]
-        )
-        method.setAccessible(true)
-        val expression: Function0[Any] = () => throw exception
-        method
-            .invoke(path, FileSystemOperation.Create, expression, Frame.internal)
-            .asInstanceOf[Result[FileStructureException, Any]]
-    end catchStructure
+        path.catchFs(FileSystemOperation.Create)(throw exception)
 
     private def assertPanic[E](result: Result[E, Any], exception: IOException)(using kyo.test.AssertScope): Unit =
         result match

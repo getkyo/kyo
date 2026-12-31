@@ -583,4 +583,11 @@ int32_t kyo_durable_close(int64_t handle) {
     return error;
 }
 
+/* rename(2) already replaces an open file, so no caller needs this here. */
+int32_t kyo_replace_open(const char *source, const char *target) {
+    (void)source;
+    (void)target;
+    return ENOTSUP;
+}
+
 #endif
