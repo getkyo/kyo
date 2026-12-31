@@ -3120,6 +3120,7 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                     sendRequest(inbound, chunkedHead("sink"))
                     collectResponse(outbound).map { first =>
                         assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("sunk"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"the answer must announce the close, observed: $first")
                         tc.awaitPendingSleeper(lingering).andThen {
                             sendRequest(inbound, "5\r\nhello\r\n0\r\n\r\n" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
                         }
@@ -3191,6 +3192,37 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
 
         "a malformed chunk is answered 400 with Connection: close, the rest of the body is drained, and the connection is closed" in
             refusedStreamedBody("5\r\nhello\r\nZZ\r\n", "HTTP/1.1 400 Bad Request")
+
+        "a decode failure on a chunked streaming route announces Connection: close, drains, and closes" in {
+            val pagedRoute  = HttpRoute.postRaw("paged").request(_.query[Int]("page").bodyStream).response(_.bodyText)
+            val paged       = pagedRoute.handler(_ => HttpResponse.ok("paged"))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(paged, hello)
+                    sendRequest(inbound, "POST /paged?page=abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"400 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "0\r\n\r\nGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread chunked body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when the chunked body was not decoded")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         "a chunk size line over the control-plane limit is answered 413 with Connection: close, drained, and closed" in
             refusedStreamedBody("F" * (defaultConfig.maxContentLength.toBytes.toInt + 1), "HTTP/1.1 413 Payload Too Large")
@@ -3296,6 +3328,786 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                                 assert(bytes == 3, s"the handler must keep the bytes that arrived, observed $bytes")
                                 assert(label == "HttpConnectionClosedException", s"observed: $label")
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A Content-Length body on a streaming route is read from the connection as the handler pulls it, like a chunked one: the handler runs
+    // before the body has arrived, and the body is not held, so maxContentLength, the bound on a body held in memory, does not refuse it.
+    // A body the handler did not read to its end is still on the connection, so the connection is drained and closed instead of being
+    // reused (RFC 9112 section 9.3), and a body that ends early fails the handler's stream (RFC 9112 section 8).
+    "a streamed Content-Length request body" - {
+
+        val sinkRoute  = HttpRoute.postRaw("sink").request(_.bodyStream).response(_.bodyText)
+        val sink       = sinkRoute.handler(_ => HttpResponse.ok("sunk"))
+        val countRoute = HttpRoute.postRaw("count").request(_.bodyStream).response(_.bodyText)
+        val count      = countRoute.handler(req => req.fields.body.run.map(spans => HttpResponse.ok(spans.map(_.size).sum.toString)))
+        val hello      = HttpHandler.getText("hello")(_ => "world")
+        def head(path: String, length: Int) = s"POST /$path HTTP/1.1\r\nHost: h\r\nContent-Length: $length\r\n\r\n"
+
+        def serveWith(config: HttpServerConfig, clock: Clock)(handlers: HttpHandler[?, ?, ?]*)
+            : (Channel.Unsafe[Span[Byte]], Channel.Unsafe[Span[Byte]], CloseProbe) =
+            val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+            val outbound = Channel.Unsafe.init[Span[Byte]](16)
+            val probe    = CloseProbe(inbound)
+            UnsafeServerDispatch.serve(routerOf(handlers, Absent), inbound, outbound, config, closeConnection = probe.hook, clock = clock)
+            (inbound, outbound, probe)
+        end serveWith
+
+        "the handler reads the body as it arrives, before the peer has sent all of it" in {
+            Latch.init(1).map { firstRead =>
+                val route   = HttpRoute.postRaw("observe").request(_.bodyStream).response(_.bodyText)
+                val handler = route.handler { req =>
+                    req.fields.body.foreach(_ => firstRead.release).map(_ => HttpResponse.ok("done"))
+                }
+                Clock.withTimeControl { _ =>
+                    Clock.use { clock =>
+                        val (inbound, outbound, _) = serveWith(defaultConfig, clock)(handler)
+                        sendRequest(inbound, head("observe", 10) + "hello")
+                        firstRead.await.andThen {
+                            assert(outbound.size().contains(0), "no answer is written before the body has been read")
+                            sendRequest(inbound, "world")
+                            collectResponse(outbound).map { response =>
+                                assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("done"), s"observed: $response")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "a body over maxContentLength reaches a streaming route, while a buffered route still answers 413" in {
+            val echoRoute = HttpRoute.postRaw("echo").request(_.bodyText).response(_.bodyText)
+            val echo      = echoRoute.handler(req => HttpResponse.ok(req.fields.body))
+            val body      = "0123456789" * 3
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig.maxContentLength(10.bytes), clock)(count, echo)
+                    sendRequest(inbound, head("count", body.length) + body)
+                    collectResponse(outbound).map { streamed =>
+                        assert(streamed.startsWith("HTTP/1.1 200 OK") && streamed.endsWith("30"), s"observed: $streamed")
+                        sendRequest(inbound, head("echo", body.length) + body)
+                        collectResponse(outbound).map { buffered =>
+                            assert(buffered.startsWith("HTTP/1.1 413 Payload Too Large"), s"observed: $buffered")
+                        }
+                    }
+                }
+            }
+        }
+
+        "bytes past the declared length are the next request: a GET pipelined behind a body read to its end is answered" in {
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(count, hello)
+                    sendRequest(inbound, head("count", 5) + "hel")
+                    sendRequest(inbound, "lo" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("5"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a handler that answers before reading its body: the rest of the body and a GET pipelined behind it are drained, and the connection is closed" in {
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(sink, hello)
+                    sendRequest(inbound, head("sink", 10) + "hello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("sunk"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"the answer must announce the close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "world" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the bytes behind the answer are read and discarded")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must be closed once the peer stops sending")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the GET behind the body is never answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "a handler that ignores a body already received with its head keeps the connection alive and answers a pipelined GET" in {
+            val refuseRoute = HttpRoute.postRaw("refuse").request(_.bodyStream).response(_.bodyText)
+            val refuse      = refuseRoute.handler(_ => Abort.fail(HttpResponse.Halt(HttpResponse.unauthorized)))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(refuse, hello)
+                    sendRequest(inbound, head("refuse", 5) + "hello" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 401 Unauthorized"), s"observed: $first")
+                        assert(
+                            !first.toLowerCase.contains("connection: close"),
+                            s"nothing remains on the wire, so keep-alive must be preserved, observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a decode failure while part of the body is still on the wire announces Connection: close, drains, and closes" in {
+            val pagedRoute  = HttpRoute.postRaw("paged").request(_.query[Int]("page").bodyStream).response(_.bodyText)
+            val paged       = pagedRoute.handler(_ => HttpResponse.ok("paged"))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(paged, hello)
+                    sendRequest(inbound, "POST /paged?page=abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"400 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when the body was still owed")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "a decode failure when the body already arrived with its head omits Connection: close and keeps the connection alive" in {
+            val pagedRoute = HttpRoute.postRaw("paged").request(_.query[Int]("page").bodyStream).response(_.bodyText)
+            val paged      = pagedRoute.handler(_ => HttpResponse.ok("paged"))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(paged, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /paged?page=abc HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloGET /hello HTTP/1.1\r\nHost: h\r\n\r\n"
+                    )
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(
+                            !first.toLowerCase.contains("connection: close"),
+                            s"keep-alive must be preserved when no body remains on the wire, observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a decode panic while part of the body is still on the wire announces Connection: close, drains, and closes" in {
+            val boomRoute   = HttpRoute.postRaw("boom").request(_.bodyStream).response(_.bodyText)
+            val boom        = boomRoute.handler(_ => throw new RuntimeException("handler boom"))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(boom, hello)
+                    sendRequest(inbound, "POST /boom?q=x HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 500 Internal Server Error"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"500 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when the body was still owed")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The bare channels arm no close watcher, so the handler is not interrupted by the close and observes how its stream ends.
+        "a connection closed mid-way through the body fails the handler's stream with HttpConnectionClosedException" in {
+            Promise.init[(String, Result[HttpException, Unit]), Any].map { outcome =>
+                Latch.init(1).map { firstRead =>
+                    val route   = HttpRoute.postRaw("upload").request(_.bodyStream).response(_.bodyText)
+                    val handler = route.handler { req =>
+                        AtomicRef.init("").map { seen =>
+                            Abort.run[HttpException](req.fields.body.foreach { span =>
+                                seen.updateAndGet(_ + new String(span.toArray, StandardCharsets.US_ASCII)).andThen(firstRead.release)
+                            }).map(result => seen.get.map(text => outcome.completeDiscard(Result.succeed((text, result)))))
+                                .andThen(HttpResponse.ok("done"))
+                        }
+                    }
+                    val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                    val outbound = Channel.Unsafe.init[Span[Byte]](16)
+                    sendRequest(inbound, head("upload", 10) + "hello")
+
+                    UnsafeServerDispatch.serve(routerOf(Seq(handler), Absent), inbound, outbound, defaultConfig)
+
+                    firstRead.await.andThen(Sync.Unsafe.defer(discard(inbound.close()))).andThen(outcome.get).map { (text, result) =>
+                        assert(text == "hello")
+                        result match
+                            case Result.Failure(_: HttpConnectionClosedException) => ()
+                            case other => fail(s"Expected HttpConnectionClosedException, got $other")
+                    }
+                }
+            }
+        }
+
+        def readText(body: Stream[Span[Byte], Async & Abort[HttpException]])(using Frame): String < (Async & Abort[HttpException]) =
+            body.run.map(spans => spans.map(s => new String(s.toArray, StandardCharsets.US_ASCII)).mkString)
+
+        "reading the body twice returns empty on the second run and leaves a pipelined GET intact" in {
+            val twiceRoute = HttpRoute.postRaw("twice").request(_.bodyStream).response(_.bodyText)
+            val twice      = twiceRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body)
+                    second <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(twice, hello)
+                    sendRequest(inbound, head("twice", 10) + "hello")
+                    sendRequest(inbound, "world")
+                    sendRequest(inbound, "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhelloworld|"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "reading the body twice with nothing pipelined behind returns empty on the second run instead of hanging" in {
+            val twiceRoute = HttpRoute.postRaw("twice").request(_.bodyStream).response(_.bodyText)
+            val twice      = twiceRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body)
+                    second <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(twice)
+                    sendRequest(inbound, head("twice", 10) + "hello")
+                    sendRequest(inbound, "world")
+                    collectResponse(outbound).map { response =>
+                        assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("\r\n\r\nhelloworld|"), s"observed: $response")
+                        assert(!inbound.closed())
+                    }
+                }
+            }
+        }
+
+        "reading a body that arrived whole with its head twice returns empty on the second run and leaves a pipelined GET intact" in {
+            val twiceRoute = HttpRoute.postRaw("twice").request(_.bodyStream).response(_.bodyText)
+            val twice      = twiceRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body)
+                    second <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(twice, hello)
+                    sendRequest(inbound, head("twice", 10) + "helloworld" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhelloworld|"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a second read after a partial first read continues from the remaining bytes and leaves a pipelined GET intact" in {
+            val splitRoute = HttpRoute.postRaw("split").request(_.bodyStream).response(_.bodyText)
+            val split      = splitRoute.handler { req =>
+                for
+                    first  <- readText(req.fields.body.take(1))
+                    second <- readText(req.fields.body)
+                    third  <- readText(req.fields.body)
+                yield HttpResponse.ok(s"$first|$second|$third")
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(split, hello)
+                    sendRequest(inbound, head("split", 10) + "hello")
+                    sendRequest(inbound, "world" + "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhello|world|"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a second read after a truncated body fails with the same HttpConnectionClosedException without replaying bytes" in {
+            Promise.init[(String, Result[HttpException, Unit], String, Result[HttpException, Unit]), Any].map { outcome =>
+                Latch.init(1).map { firstRead =>
+                    val route   = HttpRoute.postRaw("upload").request(_.bodyStream).response(_.bodyText)
+                    val handler = route.handler { req =>
+                        for
+                            seen1 <- AtomicRef.init("")
+                            res1  <- Abort.run[HttpException](req.fields.body.foreach { span =>
+                                seen1.updateAndGet(_ + new String(span.toArray, StandardCharsets.US_ASCII)).andThen(firstRead.release)
+                            })
+                            seen2 <- AtomicRef.init("")
+                            res2  <- Abort.run[HttpException](req.fields.body.foreach { span =>
+                                seen2.updateAndGet(_ + new String(span.toArray, StandardCharsets.US_ASCII)).unit
+                            })
+                            t1 <- seen1.get
+                            t2 <- seen2.get
+                            _  <- outcome.completeDiscard(Result.succeed((t1, res1, t2, res2)))
+                        yield HttpResponse.ok("done")
+                    }
+                    val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                    val outbound = Channel.Unsafe.init[Span[Byte]](16)
+                    sendRequest(inbound, head("upload", 10) + "hello")
+
+                    UnsafeServerDispatch.serve(routerOf(Seq(handler), Absent), inbound, outbound, defaultConfig)
+
+                    firstRead.await.andThen(Sync.Unsafe.defer(discard(inbound.close()))).andThen(outcome.get).map {
+                        case (t1, res1, t2, res2) =>
+                            assert(t1 == "hello", s"first read observed: $t1")
+                            assert(t2.isEmpty, s"second read must not replay bytes, observed: $t2")
+                            (res1, res2) match
+                                case (
+                                        Result.Failure(e1: HttpConnectionClosedException),
+                                        Result.Failure(e2: HttpConnectionClosedException)
+                                    ) =>
+                                    assert(e1 eq e2, "second read must report the same truncation fault")
+                                case other =>
+                                    fail(s"Expected HttpConnectionClosedException on both reads, got $other")
+                            end match
+                    }
+                }
+            }
+        }
+
+        "concurrent reads of the body never read past the declared length or corrupt a pipelined GET" in {
+            val parRoute = HttpRoute.postRaw("par").request(_.bodyStream).response(_.bodyText)
+            val par      = parRoute.handler { req =>
+                Async.zip(readText(req.fields.body), readText(req.fields.body)).map { (a, b) =>
+                    HttpResponse.ok(s"$a|$b")
+                }
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(par, hello)
+                    sendRequest(inbound, head("par", 10) + "hello")
+                    sendRequest(inbound, "world")
+                    sendRequest(inbound, "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK"), s"observed: $first")
+                        val bodyPart = first.substring(first.indexOf("\r\n\r\n") + 4)
+                        val valid    = Set("helloworld|", "|helloworld", "hello|world", "world|hello")
+                        assert(
+                            valid.contains(bodyPart),
+                            s"concurrent reads must partition the body without over-reading, observed: $bodyPart"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        def collectChunkedResponse(outbound: Channel.Unsafe[Span[Byte]])(using Frame): String < (Async & Abort[Closed]) =
+            val sb                                           = new StringBuilder
+            def readMore(): String < (Async & Abort[Closed]) =
+                outbound.safe.take.map { span =>
+                    sb.append(new String(span.toArray, StandardCharsets.US_ASCII))
+                    val s = sb.toString
+                    val h = s.indexOf("\r\n\r\n")
+                    if h >= 0 && s.indexOf("0\r\n\r\n", h + 4) >= 0 then s
+                    else readMore()
+                }
+            readMore()
+        end collectChunkedResponse
+
+        "an echo route streaming a Content-Length request body into a streaming response keeps keep-alive and answers a pipelined GET" in {
+            val echoRoute = HttpRoute.postRaw("echo").request(_.bodyStream).response(_.bodyStream)
+            val echo      = echoRoute.handler(req => HttpResponse.ok.addField("body", req.fields.body))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(echo, hello)
+                    sendRequest(inbound, head("echo", 10) + "hello")
+                    sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectChunkedResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK"), s"observed: $first")
+                        assert(!first.toLowerCase.contains("connection: close"), s"echo route must keep keep-alive, observed: $first")
+                        assert(first.contains("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "an echo route streaming a chunked request body into a streaming response keeps keep-alive and answers a pipelined GET" in {
+            val echoRoute = HttpRoute.postRaw("echo").request(_.bodyStream).response(_.bodyStream)
+            val echo      = echoRoute.handler(req => HttpResponse.ok.addField("body", req.fields.body))
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(echo, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+                    )
+                    sendRequest(inbound, "5\r\nworld\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectChunkedResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK"), s"observed: $first")
+                        assert(!first.toLowerCase.contains("connection: close"), s"echo route must keep keep-alive, observed: $first")
+                        assert(first.contains("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"), s"observed: $first")
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "a streaming response that ignores an unread request body still drains and closes the connection" in {
+            val ignoreRoute = HttpRoute.postRaw("ignore").request(_.bodyStream).response(_.bodyStream)
+            val ignore      = ignoreRoute.handler(_ =>
+                HttpResponse.ok.addField("body", Stream.init(Seq(Span.fromUnsafe("ok".getBytes(StandardCharsets.US_ASCII)))))
+            )
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(ignore, hello)
+                    sendRequest(inbound, head("ignore", 10) + "hello")
+                    collectChunkedResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.contains("2\r\nok\r\n0\r\n\r\n"), s"observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close when a streaming response left the body unread")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "an early halt on a streaming-response route while the request body is owed still announces Connection: close" in {
+            val refuseRoute = HttpRoute.postRaw("refuse-stream").request(_.bodyStream).response(_.bodyStream)
+            val refuse      = refuseRoute.handler(_ => Abort.fail(HttpResponse.Halt(HttpResponse.unauthorized)))
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) =
+                        serveWith(defaultConfig.idleTimeout(idleTimeout).lingeringTimeout(lingering), clock)(refuse, hello)
+                    sendRequest(inbound, head("refuse-stream", 10) + "hello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 401 Unauthorized"), s"observed: $first")
+                        assert(
+                            first.toLowerCase.contains("connection: close"),
+                            s"401 halt must announce Connection: close, observed: $first"
+                        )
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must close after 401 halt with unread body")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "interrupting a body read clears awaitingPeer so the idle timer does not close the connection during handler work" in {
+            Latch.init(1).map { cancelRead =>
+                Latch.init(1).map { readCancelled =>
+                    Latch.init(1).map { workDone =>
+                        val route   = HttpRoute.postRaw("race").request(_.bodyStream).response(_.bodyText)
+                        val handler = route.handler { req =>
+                            for
+                                _ <- Fiber.initUnscoped(Abort.run[HttpException](req.fields.body.run)).map { reader =>
+                                    cancelRead.await.andThen(reader.interrupt).andThen(reader.getResult.unit).andThen(readCancelled.release)
+                                }
+                                _    <- workDone.await
+                                rest <- Abort.run[HttpException](readText(req.fields.body))
+                            yield HttpResponse.ok(s"rest:${rest.getOrElse("failed")}")
+                        }
+                        val idleTimeout = 200.millis
+                        Clock.withTimeControl { tc =>
+                            Clock.use { clock =>
+                                val (inbound, outbound, _) = serveWith(defaultConfig.idleTimeout(idleTimeout), clock)(handler)
+                                sendRequest(inbound, head("race", 10) + "hello")
+                                pollUntil(inbound.pendingTakes().contains(1)).map { parked =>
+                                    assert(parked, "the body read must park on inbound waiting for the rest of the body")
+                                    cancelRead.release.andThen(readCancelled.await).andThen {
+                                        tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                            assert(
+                                                !inbound.closed(),
+                                                "the idle timer must not close the connection while the handler is not awaiting the peer"
+                                            )
+                                            sendRequest(inbound, "world")
+                                            workDone.release.andThen {
+                                                collectResponse(outbound).map { response =>
+                                                    assert(
+                                                        response.startsWith("HTTP/1.1 200 OK") && response.endsWith("\r\n\r\nrest:world"),
+                                                        s"observed: $response"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    "mixed streaming and buffered routes on the same path node" - {
+        import HttpPath./
+
+        val streamingHeight = HttpRoute
+            .postRaw("block" / HttpPath.Capture[Int]("height"))
+            .request(_.bodyStream)
+            .response(_.bodyText)
+            .handler { req =>
+                req.fields.body.run.map(spans => HttpResponse.ok(s"height:${req.fields.height}:${spans.map(_.size).sum}"))
+            }
+
+        val bufferedHash = HttpRoute
+            .postRaw("block" / HttpPath.Capture[String]("hash"))
+            .request(_.bodyText)
+            .response(_.bodyText)
+            .handler(req => HttpResponse.ok(s"hash:${req.fields.hash}:${req.fields.body}"))
+
+        val hello = HttpHandler.getText("hello")(_ => "world")
+
+        def serveWith(config: HttpServerConfig, clock: Clock)(handlers: HttpHandler[?, ?, ?]*)
+            : (Channel.Unsafe[Span[Byte]], Channel.Unsafe[Span[Byte]], CloseProbe) =
+            val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+            val outbound = Channel.Unsafe.init[Span[Byte]](16)
+            val probe    = CloseProbe(inbound)
+            UnsafeServerDispatch.serve(routerOf(handlers, Absent), inbound, outbound, config, closeConnection = probe.hook, clock = clock)
+            (inbound, outbound, probe)
+        end serveWith
+
+        "Content-Length request advancing from a streaming candidate to a buffered candidate returns 200 and preserves keep-alive" in {
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(
+                            first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhash:abc:helloworld"),
+                            s"observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "Content-Length request over maxContentLength advancing from streaming to buffered returns 413 with Connection: close" in {
+            val idleTimeout = 200.millis
+            val lingering   = 700.millis
+            val config      = defaultConfig.maxContentLength(5.bytes).idleTimeout(idleTimeout).lingeringTimeout(lingering)
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) = serveWith(config, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 413 Payload Too Large"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"413 must announce Connection: close, observed: $first")
+                        tc.awaitPendingSleeper(lingering).andThen {
+                            sendRequest(inbound, "worldGET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                        }
+                    }.andThen {
+                        pollUntil(inbound.size().contains(0)).map { drained =>
+                            assert(drained, "the unread body tail must be drained")
+                            tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                                probe.closed.map { closed =>
+                                    assert(closed, "the connection must be closed after 413")
+                                    assert(outbound.size().contains(0) || outbound.closed(), "the pipelined GET must not be answered")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "Content-Length request over maxContentLength matching the streaming candidate still succeeds" in {
+            val body   = "0123456789" * 3
+            val config = defaultConfig.maxContentLength(10.bytes)
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(config, clock)(streamingHeight, bufferedHash)
+                    sendRequest(inbound, s"POST /block/42 HTTP/1.1\r\nHost: h\r\nContent-Length: ${body.length}\r\n\r\n$body")
+                    collectResponse(outbound).map { response =>
+                        assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("\r\n\r\nheight:42:30"), s"observed: $response")
+                    }
+                }
+            }
+        }
+
+        "chunked request advancing from a streaming candidate to a buffered candidate returns 200 and preserves keep-alive" in {
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /block/abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n" +
+                            "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n"
+                    )
+                    collectResponse(outbound).map { first =>
+                        assert(
+                            first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhash:abc:helloworld"),
+                            s"observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
+                        }
+                    }
+                }
+            }
+        }
+
+        "chunked request over maxContentLength advancing from streaming to buffered returns 413 with Connection: close" in {
+            val idleTimeout = 200.millis
+            val config      = defaultConfig.maxContentLength(5.bytes).idleTimeout(idleTimeout)
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) = serveWith(config, clock)(streamingHeight, bufferedHash, hello)
+                    sendRequest(
+                        inbound,
+                        "POST /block/abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"
+                    )
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 413 Payload Too Large"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"413 must announce Connection: close, observed: $first")
+                        tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                            probe.closed.map(closed => assert(closed, "the connection must be closed after chunked 413"))
+                        }
+                    }
+                }
+            }
+        }
+
+        "malformed chunked request advancing from streaming to buffered returns 400 with Connection: close" in {
+            val idleTimeout = 200.millis
+            val config      = defaultConfig.idleTimeout(idleTimeout)
+            Clock.withTimeControl { tc =>
+                Clock.use { clock =>
+                    val (inbound, outbound, probe) = serveWith(config, clock)(streamingHeight, bufferedHash)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nZZ\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(first.startsWith("HTTP/1.1 400 Bad Request"), s"observed: $first")
+                        assert(first.toLowerCase.contains("connection: close"), s"400 must announce Connection: close, observed: $first")
+                        tc.advance(idleTimeout).andThen(tc.advance(idleTimeout)).andThen {
+                            probe.closed.map(closed => assert(closed, "the connection must be closed after malformed chunked body"))
+                        }
+                    }
+                }
+            }
+        }
+
+        "buffered candidate advancing to a streaming candidate delivers a single-pass body stream" in {
+            val bufferedHeight = HttpRoute
+                .postRaw("block" / HttpPath.Capture[Int]("height"))
+                .request(_.bodyText)
+                .response(_.bodyText)
+                .handler(req => HttpResponse.ok(s"height:${req.fields.height}:${req.fields.body}"))
+            val streamingHash = HttpRoute
+                .postRaw("block" / HttpPath.Capture[String]("hash"))
+                .request(_.bodyStream)
+                .response(_.bodyText)
+                .handler { req =>
+                    def readText =
+                        req.fields.body.run.map(spans => spans.map(s => new String(s.toArray, StandardCharsets.US_ASCII)).mkString)
+                    for
+                        first  <- readText
+                        second <- readText
+                    yield HttpResponse.ok(s"hash:${req.fields.hash}:$first|$second")
+                    end for
+                }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(bufferedHeight, streamingHash, hello)
+                    sendRequest(inbound, "POST /block/abc HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhelloworld")
+                    sendRequest(inbound, "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n")
+                    collectResponse(outbound).map { first =>
+                        assert(
+                            first.startsWith("HTTP/1.1 200 OK") && first.endsWith("\r\n\r\nhash:abc:helloworld|"),
+                            s"observed: $first"
+                        )
+                        collectResponse(outbound).map { second =>
+                            assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), s"observed: $second")
+                            assert(!inbound.closed())
                         }
                     }
                 }

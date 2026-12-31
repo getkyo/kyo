@@ -35,8 +35,9 @@ final private[kyo] class Http1StreamContext(
     @volatile private var _phase: Http1StreamContext.ReadPhase = Http1StreamContext.ReadPhase.HeadPending
     @volatile private var _bodyProgress: Long                  = 0L
     @volatile private var _awaitingPeer: Boolean               = false
-    // Written by a chunked decode fiber on its own carrier and read on the handler's completion; the dispatch restarts the parser only
-    // once the decode has reached the terminal chunk, and the atomic carries the write across the carriers.
+    // Written by a body reader (a chunked decode fiber or a streamed Content-Length read) on its own carrier and read on the handler's
+    // completion; the dispatch restarts the parser only once the full body has been received, and the atomic carries the write across
+    // carriers.
     private val _leftover: AtomicRef.Unsafe[Span[Byte]] = AtomicRef.Unsafe.init(Span.empty[Byte])
     // The last write the outbound channel could not take at once, while it is still pending. Writes complete in order, so once it
     // completes every earlier one has too.
@@ -49,6 +50,7 @@ final private[kyo] class Http1StreamContext(
         _leftover.set(Span.empty[Byte])
         _mustCloseConnection = false
         _announceClose = !req.isKeepAlive
+        _awaitingPeer = false
         _phase =
             if req.bodyBeyond(body.size) then Http1StreamContext.ReadPhase.BodyPending
             else Http1StreamContext.ReadPhase.Handling
@@ -83,10 +85,14 @@ final private[kyo] class Http1StreamContext(
 
     def bodyProgress: Long = _bodyProgress
 
-    /** Marks the body reader as about to suspend on the connection; the next read that returns clears it. A reader parked elsewhere (on
-      * its own output, on the handler) is not waiting for the peer, and the idle timer must not read its silence as the peer's.
+    /** Marks the body reader as about to suspend on the connection; cleared when the read returns or is interrupted. A reader parked
+      * elsewhere (on its own output, on the handler) is not waiting for the peer, and the idle timer must not read its silence as the
+      * peer's.
       */
     def awaitPeer(): Unit = _awaitingPeer = true
+
+    /** Clears the awaiting-peer mark once a body read finishes or is interrupted. */
+    def stopAwaitingPeer(): Unit = _awaitingPeer = false
 
     def awaitingPeer: Boolean = _awaitingPeer
 
@@ -99,8 +105,8 @@ final private[kyo] class Http1StreamContext(
         result
     end takeBodySpan
 
-    /** Records the bytes a chunked decoder read past the body's end, which belong to the next request. A chunked request has no
-      * Content-Length, so `readBody` never records a leftover for the same request.
+    /** Records bytes read past the body's end (by a chunked decoder or a streamed Content-Length reader), which belong to the next
+      * request. Neither path uses `readBody`, so `readBody` never records a leftover for the same request.
       */
     def setLeftover(bytes: Span[Byte]): Unit =
         if bytes.nonEmpty then _leftover.set(bytes)
