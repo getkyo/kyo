@@ -60,6 +60,52 @@ class WebSocketSessionTest extends kyo.BaseHttpTest:
         yield assert(count == 1)
     }
 
+    "interrupting either loop is quiet while reader and writer defects still warn" in {
+        def runReader(error: Throwable)(using Frame) =
+            val transport = new kyo.internal.transport.TransportStream:
+                def read(using Frame): Stream[Span[Byte], Async]       = Stream.init(Abort.panic(error): Seq[Span[Byte]] < Async)
+                def write(data: Span[Byte])(using Frame): Unit < Async = Kyo.unit
+            WebSocketSession.run(transport, transport.read, HttpWebSocket.Config(), mask = true)(_.onPeerClose)
+        end runReader
+
+        def runWriter(error: Throwable)(using Frame) =
+            Latch.init(1).map { reply =>
+                val transport = new kyo.internal.transport.TransportStream:
+                    def read(using Frame): Stream[Span[Byte], Async] =
+                        Stream.init(reply.await.andThen(Seq(Span.fromUnsafe(Array[Byte](0x88.toByte, 0)))))
+                    def write(data: Span[Byte])(using Frame): Unit < Async =
+                        if (data(0) & 15) == 8 then reply.release else Abort.panic(error)
+                WebSocketSession.run(
+                    transport,
+                    transport.read,
+                    HttpWebSocket.Config(),
+                    mask = true
+                )(_.put(HttpWebSocket.Payload.Text("last")))
+            }
+        end runWriter
+
+        val writerDefect = new IllegalStateException("writer defect")
+        val defect       = new IllegalStateException("reader defect")
+        for
+            events <- AtomicRef.init(Chunk.empty[Log.Event])
+            sink = new Log.Unsafe.ConsoleLogger("reader", Log.Level.warn):
+                // Unsafe: the log dispatcher can call this sink on a separate fiber.
+                override def emit(event: Log.Event)(using AllowUnsafe): Unit =
+                    discard(events.unsafe.getAndUpdate(_.append(event)))
+            _ <- Log.let(Log(sink)) {
+                runReader(Interrupted(Frame.internal, "session closed")).andThen(runReader(defect))
+                    .andThen(runWriter(Interrupted(Frame.internal, "session closed"))).andThen(runWriter(writerDefect))
+            }
+            // The session waits for the reader, while the log daemon dispatches independently.
+            _        <- Log.flush
+            warnings <- events.get
+        yield
+            assert(warnings.map(_.message) == Chunk("HttpWebSocket reader panicked", "HttpWebSocket writer panicked"), warnings.toString)
+            assert(warnings.head.throwable.contains(defect))
+            assert(warnings.last.throwable.contains(writerDefect))
+        end for
+    }
+
     "closeOnReturn" - {
 
         "closes with 1000 when no close was decided and the reader still runs" in {

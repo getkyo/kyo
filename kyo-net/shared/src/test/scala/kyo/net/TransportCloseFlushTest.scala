@@ -8,21 +8,11 @@ import kyo.net.internal.transport.WriteState
   * [[NetConfig.closeFlushGrace]]. Runs over every registered backend with real sockets.
   *
   * The client is a kyo connection that never takes from its inbound channel: once that channel and both kernel buffers are full, the
-  * server's WritePump parks on writability and no byte moves again. The grace runs on the transport's live clock, so the release is
-  * awaited by polling with a bound far above the grace; the bound only turns a hang into a failure.
+  * server's WritePump parks on writability. Await the driver's release signal while the client is still connected.
   */
 class TransportCloseFlushTest extends Test:
 
     import AllowUnsafe.embrace.danger
-
-    private def awaitCondition(bound: Duration)(cond: => Boolean)(using Frame): Boolean < Async =
-        val deadline = java.lang.System.nanoTime() + bound.toNanos
-        Loop(()) { _ =>
-            if cond then Loop.done(true)
-            else if java.lang.System.nanoTime() >= deadline then Loop.done(false)
-            else Async.sleep(5.millis).andThen(Loop.continue(()))
-        }
-    end awaitCondition
 
     private def parkedOnWritable(conn: InternalConnection[?]): Boolean =
         conn.writeState match
@@ -54,10 +44,33 @@ class TransportCloseFlushTest extends Test:
             server   <- accepted.safe.get.map(_.asInstanceOf[InternalConnection[?]])
             stalled  <- fillUntilStalled(server)
             _        <- Sync.defer(server.close())
-            released <- awaitCondition(10.seconds)(server.isReleased)
+            _        <- server.released.safe.get
         yield
             assert(stalled, "the server's WritePump never parked on a full socket, so the close would not exercise the flush bound")
-            assert(released, "a close whose peer never reads must release the descriptor once a grace window passes with no write progress")
+            assert(
+                server.isReleased,
+                "a close whose peer never reads must release the descriptor once a grace window passes with no write progress"
+            )
+        end for
+    }
+
+    "abort releases a stalled socket while the peer remains connected and silent" - eachBackend { transport =>
+        val config   = NetConfig(channelCapacity = 1, closeFlushGrace = NetConfig.Grace.unlimited)
+        val accepted = Promise.Unsafe.init[Connection, Any]()
+        for
+            listener <- transport.listen("127.0.0.1", 0, 128, config)(conn => accepted.completeDiscard(Result.succeed(conn))).safe.get
+            _        <- Scope.ensure(Sync.defer(listener.close()))
+            client   <- transport.connect("127.0.0.1", listener.port).safe.get
+            _        <- Scope.ensure(Sync.defer(client.abort()))
+            server   <- accepted.safe.get.map(_.asInstanceOf[InternalConnection[?]])
+            stalled  <- fillUntilStalled(server)
+            _        <- Sync.defer(server.close())
+            _        <- Sync.defer(server.abort())
+            _        <- server.released.safe.get
+        yield
+            assert(stalled)
+            assert(!server.isOpen)
+            assert(server.released.done())
         end for
     }
 
@@ -82,6 +95,7 @@ class TransportCloseFlushTest extends Test:
                 else client.inbound.safe.take.map(span => Loop.continue(acc ++ span.toArray))
             }
             (_, received) <- Async.zip(sendThenClose, drain)
+            _             <- server.released.safe.get
             afterEnd      <- Abort.run[Closed](client.inbound.safe.take)
         yield
             assert(received.sameElements(payload), s"every queued byte must reach the peer in order; got ${received.length} bytes")

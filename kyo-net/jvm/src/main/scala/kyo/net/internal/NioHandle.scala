@@ -160,32 +160,36 @@ private[kyo] object NioHandle:
     end initTls
 
     /** Close the handle: send TLS close_notify if TLS (best-effort, non-blocking), then close channel. */
-    def close(handle: NioHandle)(using AllowUnsafe): Unit =
-        handle.tls.foreach { tls =>
-            // Unsafe: spinAcquire spins on engineGate (AtomicBoolean.Unsafe). The spin is bounded because
-            // the gate is held only for the duration of one engine wrap cycle (brief), so progress is
-            // guaranteed. Acquired before closeOutbound/wrap so close_notify generation is serialized with
-            // any in-progress engine op (dispatchReadTls or writeTls) that may be running concurrently.
-            // Released in finally so a throw in closeOutbound or wrap does not leak the gate permanently.
-            @tailrec def spinAcquire(): Unit =
-                if !handle.engineGate.compareAndSet(false, true) then spinAcquire()
-            spinAcquire()
-            try
-                tls.engine.closeOutbound()
-                // Generate the close_notify alert record (RFC 8446 6.1 / RFC 5246 7.2.1). The wrap call
-                // produces the alert into a scratch buffer to avoid a data race with the selector thread's
-                // tls.netOutBuf. The send is best-effort and non-blocking: if the kernel send buffer is full
-                // the alert is dropped and the peer observes a bare FIN (truncation-observable), but that is
-                // the same outcome as not sending it at all, and the close still completes immediately.
-                val empty  = ByteBuffer.allocate(0)
-                val notify = ByteBuffer.allocate(tls.engine.getSession.getPacketBufferSize)
-                tls.engine.wrap(empty, notify)
-                notify.flip()
-                if notify.hasRemaining then discard(handle.channel.write(notify))
-            catch case _: Exception => ()
-            finally handle.engineGate.set(false)
-            end try
-        }
+    def close(handle: NioHandle, abort: Boolean = false)(using AllowUnsafe): Unit =
+        // Never append an alert to a partial record. An abort also skips acquiring the TLS engine gate.
+        if !abort then
+            handle.tls.foreach { tls =>
+                // Unsafe: spinAcquire spins on engineGate (AtomicBoolean.Unsafe). The spin is bounded because
+                // the gate is held only for the duration of one engine wrap cycle (brief), so progress is
+                // guaranteed. Acquired before closeOutbound/wrap so close_notify generation is serialized with
+                // any in-progress engine op (dispatchReadTls or writeTls) that may be running concurrently.
+                // Released in finally so a throw in closeOutbound or wrap does not leak the gate permanently.
+                @tailrec def spinAcquire(): Unit =
+                    if !handle.engineGate.compareAndSet(false, true) then spinAcquire()
+                spinAcquire()
+                try
+                    if !tls.pendingCiphertext then
+                        tls.engine.closeOutbound()
+                        // Generate the close_notify alert record (RFC 8446 6.1 / RFC 5246 7.2.1). The wrap call
+                        // produces the alert into a scratch buffer to avoid a data race with the selector thread's
+                        // tls.netOutBuf. The send is best-effort and non-blocking: if the kernel send buffer is full
+                        // the alert is dropped and the peer observes a bare FIN (truncation-observable), but that is
+                        // the same outcome as not sending it at all, and the close still completes immediately.
+                        val empty  = ByteBuffer.allocate(0)
+                        val notify = ByteBuffer.allocate(tls.engine.getSession.getPacketBufferSize)
+                        tls.engine.wrap(empty, notify)
+                        notify.flip()
+                        if notify.hasRemaining then discard(handle.channel.write(notify))
+                catch case _: Exception => ()
+                finally handle.engineGate.set(false)
+                end try
+            }
+        end if
         try handle.channel.close()
         catch case _: java.io.IOException => ()
     end close

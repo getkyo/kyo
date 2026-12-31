@@ -86,8 +86,10 @@ private[kyo] object WebSocketSession:
                                         // fires, after which a put fails.
                                         readFiber.getResult.map { result =>
                                             val log = result match
-                                                case Result.Panic(t) => Log.warn("HttpWebSocket reader panicked", t)
-                                                case _               => Kyo.unit
+                                                // The close deadline and scope teardown both interrupt a reader waiting on the peer.
+                                                case Result.Panic(_: Interrupted) => Kyo.unit
+                                                case Result.Panic(t)              => Log.warn("HttpWebSocket reader panicked", t)
+                                                case _                            => Kyo.unit
                                             log.andThen(closeReasonRef.get).map { reason =>
                                                 if reason.isEmpty then outbound.closeDiscard
                                                 else WebSocketCodec.closeKeepingQueued(outbound)
@@ -106,10 +108,11 @@ private[kyo] object WebSocketSession:
                                                     }
                                                 }.map { result =>
                                                     val log = result match
-                                                        case Result.Failure(_: Closed) => Kyo.unit
-                                                        case Result.Failure(e)         => Log.warn(s"HttpWebSocket writer failed: $e")
-                                                        case Result.Panic(t)           => Log.warn("HttpWebSocket writer panicked", t)
-                                                        case Result.Success(_)         => Kyo.unit
+                                                        case Result.Failure(_: Closed)    => Kyo.unit
+                                                        case Result.Failure(e)            => Log.warn(s"HttpWebSocket writer failed: $e")
+                                                        case Result.Panic(_: Interrupted) => Kyo.unit
+                                                        case Result.Panic(t)              => Log.warn("HttpWebSocket writer panicked", t)
+                                                        case Result.Success(_)            => Kyo.unit
                                                     log.andThen(stopPing).andThen(closeReasonRef.get).map {
                                                         case Present((code, reason)) => writeClose(code, reason)
                                                         case Absent                  => Kyo.unit

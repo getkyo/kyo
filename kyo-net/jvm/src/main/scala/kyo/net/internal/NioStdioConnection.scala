@@ -37,7 +37,8 @@ private[kyo] object NioStdioConnection:
         val inboundCh         = Channel.Unsafe.init[Span[Byte]](channelCapacity)
         val outboundCh        = Channel.Unsafe.init[Span[Byte]](channelCapacity)
         val closedFlag        = AtomicBoolean.Unsafe.init(false)
-        val closingPromise    = Promise.Unsafe.init[Unit, Any]()
+        val closingPromise    = Promise.Unsafe.initUninterruptible[Unit, Any]()
+        val releasePromise    = Promise.Unsafe.initUninterruptible[Unit, Any]()
 
         def closeConnection()(using AllowUnsafe, Frame): Unit =
             // Close both channels; there is no driver to cancel, and fds 0/1 are never touched (the process owns them). Idempotent via the CAS.
@@ -83,13 +84,17 @@ private[kyo] object NioStdioConnection:
                     }
                 }
             }.unit
-        })
+        }.onComplete(_ => releasePromise.completeUnitDiscard()))
 
         new NetConnection:
-            def inbound: Channel.Unsafe[Span[Byte]]             = inboundCh
-            def outbound: Channel.Unsafe[Span[Byte]]            = outboundCh
-            def isOpen(using AllowUnsafe): Boolean              = !closedFlag.get()
-            def close()(using AllowUnsafe, Frame): Unit         = closeConnection()
+            def inbound: Channel.Unsafe[Span[Byte]]                  = inboundCh
+            def outbound: Channel.Unsafe[Span[Byte]]                 = outboundCh
+            def isOpen(using AllowUnsafe): Boolean                   = !closedFlag.get()
+            def close()(using AllowUnsafe, Frame): Unit              = closeConnection()
+            def released(using AllowUnsafe): Fiber.Unsafe[Unit, Any] = releasePromise
+            def abort()(using AllowUnsafe, Frame): Unit              =
+                discard(outboundCh.close())
+                closeConnection()
             private[kyo] def onClosing: Fiber.Unsafe[Unit, Any] = closingPromise
             // not upgradable: no driver or socket, so the answer is known immediately
             def detachForUpgrade()(using AllowUnsafe, Frame): Fiber.Unsafe[Maybe[Chunk[Span[Byte]]], Any] =

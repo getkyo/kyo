@@ -39,6 +39,38 @@ class PollerIoDriverBackpressureCloseTest extends Test:
         p
     end fifoBarrier
 
+    "failed writability settles a graceful TLS close even with no grace timer" in {
+        assumePoller()
+        PosixTestSockets.smallBufferedPair(sndBuf = 4096, rcvBuf = 4096).map { case (fd, peer) =>
+            val real    = PollerBackend.default()
+            val backend = RecordingPollerBackend(real)
+            val driver  = TestDrivers.forBackend(backend, real.create())
+            val payload = Span.fromUnsafe(Array.fill[Byte](600000)(42))
+            val handle  = PosixHandle.socket(fd, payload.size, Absent, Frame.internal)
+            handle.driver = driver
+            handle.tls = Present(new PassThroughEngine)
+            val conn = kyo.net.internal.transport.Connection.init(handle, driver, 1)
+            discard(driver.start())
+            Sync.ensure(Sync.defer {
+                conn.abort()
+                driver.close()
+                discard(sock.close(peer))
+            }) {
+                discard(driver.write(handle, payload, 0))
+                conn.close()
+                for
+                    _ <- backend.registeredWrite(fd).safe.get
+                    _ <- fifoBarrier(driver).safe.get
+                    _ = assert(!conn.released.done())
+                    // Deliver the same terminal failure as an error event on the armed write registration.
+                    _ = handle.pendingWritablePromise.get.completeDiscard(Result.fail(Closed("poller", Frame.internal, "reset")))
+                    _ <- Async.timeout(5.seconds)(conn.released.safe.get)
+                yield assert(handle.unsentTailBytes == 0)
+                end for
+            }
+        }
+    }
+
     "a write-backpressure waiter parked during close is failed Closed, never stranded" in {
         if kyo.internal.Platform.isJS then Sync.defer(succeed)
         else
@@ -69,6 +101,8 @@ class PollerIoDriverBackpressureCloseTest extends Test:
                 )
                 // Drain the engine FIFO so the park's double-check (releaseBackpressureWaiter) has run (it no-ops: the tail is still high), leaving
                 // no FIFO op to race the teardown.
+                val drained = Promise.Unsafe.init[Unit, Any]()
+                handle.awaitWriteDrain(() => drained.completeUnitDiscard())
                 fifoBarrier(driver).safe.get.map { _ =>
                     // Complete the teardown (the close path's freeResources). With the bug this clears the waiter without failing it: stranded.
                     PosixHandle.close(handle)
@@ -76,6 +110,7 @@ class PollerIoDriverBackpressureCloseTest extends Test:
                     discard(sock.close(writeFd))
                     discard(sock.close(peerFd))
                     // The parked waiter MUST be resolved as a Closed failure, never left pending. A pending waiter is the stranded-WritePump deadlock.
+                    assert(drained.done(), "close stranded the pending drain")
                     assert(
                         waiter.done(),
                         "the parked backpressure waiter was stranded by close (its promise was never completed): the WritePump fiber would hang forever"

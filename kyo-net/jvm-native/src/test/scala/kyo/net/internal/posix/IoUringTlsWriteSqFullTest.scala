@@ -4,7 +4,6 @@ import kyo.*
 import kyo.ffi.Buffer
 import kyo.ffi.Ffi
 import kyo.net.Test
-import kyo.net.internal.TlsEngine
 import kyo.net.internal.transport.ReadOutcome
 import kyo.net.internal.transport.WriteResult
 
@@ -29,7 +28,7 @@ import kyo.net.internal.transport.WriteResult
   * invariant is proven end to end: the peer read delivers exactly the written payload, so the SQ-full TLS write was parked and re-flushed rather
   * than stranded.
   *
-  * The engine is a local pass-through double whose "ciphertext" is the plaintext, so the peer can assert exact bytes without a TLS provider or a
+  * The engine is a pass-through double whose "ciphertext" is the plaintext, so the peer can assert exact bytes without a TLS provider or a
   * handshake. What is under test is the driver's tail/flush bookkeeping, which is engine-independent.
   *
   * Gated by [[PosixTestSockets.assumeUring]] (cancels off Linux and where a real ring cannot init).
@@ -39,38 +38,6 @@ class IoUringTlsWriteSqFullTest extends Test:
     import AllowUnsafe.embrace.danger
 
     private def sock = Ffi.load[SocketBindings]
-
-    /** Pass-through TLS engine: the wire bytes ARE the plaintext, so a peer read can assert exact equality. `writePlain` stages the whole
-      * plaintext and reports it consumed; `drainCiphertext` hands those staged bytes back once and then reports 0, so `encryptPlaintext`'s drain
-      * loop terminates after one record.
-      */
-    private class PassThroughEngine extends TlsEngine:
-        private var staged: Array[Byte] = Array.emptyByteArray
-
-        override def writePlain(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int =
-            staged = Array.tabulate[Byte](len)(i => buf.get(i))
-            len
-
-        override def drainCiphertext(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int =
-            val n = math.min(len, staged.length)
-            var i = 0
-            while i < n do
-                buf.set(i, staged(i))
-                i += 1
-            end while
-            staged = Array.emptyByteArray
-            n
-        end drainCiphertext
-
-        override def handshakeStep()(using AllowUnsafe): Int                             = 1
-        override def feedCiphertext(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int = 0
-        override def readPlain(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int      = 0
-        override def hasBufferedPlaintext(using AllowUnsafe): Boolean                    = false
-        override def readBuffered()(using AllowUnsafe): Span[Byte]                       = Span.empty
-        override def serverEndPointHash()(using AllowUnsafe): Maybe[Span[Byte]]          = Absent
-        override def shutdownStep()(using AllowUnsafe): Int                              = 0
-        override def free()(using AllowUnsafe): Unit                                     = ()
-    end PassThroughEngine
 
     /** Allocate a REAL io_uring ring at `depth`, build a driver over it with its reap loop started, run `body`, then close the driver. The reap
       * loop must run: the append+flush drains on the reap carrier and the stalled-send re-flush runs from the reap loop, so the SQ-full

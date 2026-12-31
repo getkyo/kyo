@@ -802,6 +802,7 @@ final private[kyo] class JsTransport private (
             // come from stdin and whose write goes to stdout. destroy() is a no-op: the process owns fds 0/1.
             val shim   = stdioShim()
             val handle = JsHandle.init(shim, driver, frame)
+            handle.stdio = true
             // stdio keeps peerCloseGrace = Infinity: no TCP peer to reclaim against.
             val connection = Connection.init(handle, driver, channelCapacity)
             if connection.start() then

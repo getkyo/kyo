@@ -23,7 +23,7 @@ import kyo.net.internal.transport.WriteResult
   * pass through unchanged.
   */
 final private[net] class BlockingReaderDriver private (real: IoDriver[PosixHandle], sockets: SocketBindings)
-    extends IoDriver[PosixHandle]:
+    extends PosixIoDriver:
 
     def label: String = "BlockingReaderDriver"
 
@@ -114,6 +114,8 @@ final private[net] class BlockingReaderDriver private (real: IoDriver[PosixHandl
     def cancel(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
         real.cancel(handle)
 
+    override def awaitWriteDrain(handle: PosixHandle, drained: () => Unit)(using AllowUnsafe, Frame): Unit =
+        real.awaitWriteDrain(handle, drained)
     def closeHandle(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
         real.closeHandle(handle)
 
