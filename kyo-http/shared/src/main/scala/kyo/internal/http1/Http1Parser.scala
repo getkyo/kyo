@@ -184,7 +184,7 @@ final private[kyo] class Http1Parser(
                 val cl        = request.contentLength
                 val available = pos + leftoverRemaining
                 val bodySpan  =
-                    if cl > 0 && available > 0 then takeBytes(math.min(available, cl))
+                    if cl > 0 && available > 0 then takeBytes(math.min(available.toLong, cl).toInt)
                     else if request.isChunked && available > 0 then takeBytes(available)
                     else Span.empty[Byte]
                 onRequestParsed(request, bodySpan)
@@ -697,23 +697,20 @@ final private[kyo] class Http1Parser(
     end detectSpecialHeader
 
     /** Parses a decimal integer from raw bytes. Returns -1 on failure or overflow. */
-    private def parseContentLength(src: Array[Byte], off: Int, len: Int): Int =
+    private def parseContentLength(src: Array[Byte], off: Int, len: Int): Long =
         if len <= 0 then -1
         else
-            @tailrec def loop(i: Int, acc: Int): Int =
+            @tailrec def loop(i: Int, acc: Long): Long =
                 if i >= len then acc
                 else
                     val b = src(off + i)
                     if b < '0' || b > '9' then -1
                     else
                         val digit = b - '0'
-                        // Overflow guard: Int.MaxValue = 2147483647
-                        // If acc > 214748364, then acc*10 overflows.
-                        // If acc == 214748364 and digit > 7, then acc*10+digit overflows.
-                        if acc > 214748364 || (acc == 214748364 && digit > 7) then -1
+                        if acc > Long.MaxValue / 10 || (acc == Long.MaxValue / 10 && digit > Long.MaxValue % 10) then -1L
                         else loop(i + 1, acc * 10 + digit)
                     end if
-            loop(0, 0)
+            loop(0, 0L)
     end parseContentLength
 
     // Field name and value comparison lives in HeaderTokens, which takes a length and compares it. The local helpers

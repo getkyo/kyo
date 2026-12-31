@@ -40,7 +40,7 @@ final class HttpWebSocket private[kyo] (
     def put(frame: HttpWebSocket.Payload)(using Frame): Unit < (Async & Abort[Closed]) =
         outbound.put(frame)
 
-    /** Receives the next frame from the remote peer. Suspends until a frame arrives. */
+    /** Receives one complete message, reassembling fragments before decoding text. */
     def take()(using Frame): HttpWebSocket.Payload < (Async & Abort[Closed]) =
         inbound.take
 
@@ -48,11 +48,11 @@ final class HttpWebSocket private[kyo] (
     def offer(frame: HttpWebSocket.Payload)(using Frame): Boolean < (Abort[Closed] & Sync) =
         outbound.offer(frame)
 
-    /** Attempts to receive a frame without suspending. Returns Absent if no frame is available. */
+    /** Attempts to receive a complete message without suspending. Returns Absent if none is available. */
     def poll()(using Frame): Maybe[HttpWebSocket.Payload] < (Abort[Closed] & Sync) =
         inbound.poll
 
-    /** Returns a stream of all inbound frames. Terminates when the connection closes. */
+    /** Returns a stream of all inbound messages. Terminates when the connection closes. */
     def stream(using Tag[Emit[Chunk[HttpWebSocket.Payload]]], Frame): Stream[HttpWebSocket.Payload, Async] =
         inbound.streamUntilClosed()
 
@@ -66,9 +66,11 @@ final class HttpWebSocket private[kyo] (
 
     /** Completes when the remote peer closes the WebSocket (graceful close frame or transport EOF).
       *
-      * The backend does NOT automatically close the outbound channel on peer close. Applications that
-      * compose long-lived sender/receiver fibers (e.g. via `Async.race`) should include `onPeerClose`
-      * in the race to terminate promptly when the peer goes away:
+      * Interrupting one wait leaves other and future waits intact.
+      * The peer's close closes the outbound channel at once, and a later `put` fails with `Closed`. After a Close frame the frames already
+      * put are sent, then the Close frame that answers it (RFC 6455 section 5.5.1); after a transport EOF nothing more is sent.
+      * Applications that compose long-lived fibers waiting on something other than this WebSocket (e.g. via `Async.race`) should include
+      * `onPeerClose` in the race to terminate promptly when the peer goes away:
       *
       * {{{
       * Async.race(sender, receiver, ws.onPeerClose).unit
@@ -84,6 +86,10 @@ end HttpWebSocket
 
 object HttpWebSocket:
 
+    // Unsafe: every waiter shares the same promise. Losing a race cancels only that waiter.
+    private[kyo] def initPeerClosed(using Frame): Fiber.Promise[Unit, Any] < Sync =
+        Sync.Unsafe.defer(Fiber.Promise.Unsafe.initUninterruptible[Unit, Any]().safe)
+
     /** A HttpWebSocket message frame — either text (UTF-8) or binary.
       *
       * Protocol-level frames (ping, pong, close) are handled internally by backends and are not exposed to user code.
@@ -97,16 +103,18 @@ object HttpWebSocket:
       * @param bufferSize
       *   Channel capacity for inbound and outbound message queues. Controls backpressure — when a channel is full, the sender suspends.
       * @param maxFrameSize
-      *   Maximum size of a single HttpWebSocket frame, narrowed where it is used as kyo-core's stream reads narrow their buffers: zero
-      *   becomes one byte and a size beyond `Int.MaxValue` becomes `Int.MaxValue`, the most one frame payload can hold. Frames exceeding
-      *   this limit cause the connection to close. Default is 16 MiB,
+      *   Maximum size of a single HttpWebSocket data frame, and of a message reassembled from fragments, narrowed where it is used as kyo-core's
+      *   stream reads narrow their buffers: zero becomes one byte and a size beyond `Int.MaxValue` becomes `Int.MaxValue`, the most one
+      *   frame payload can hold. A frame or message exceeding this limit closes the connection with code 1009. Default is 16 MiB,
       *   which comfortably handles realistic single-frame payloads (Chrome CDP screenshots up to ~4K, large RPC responses, base64-encoded
       *   binary uploads) while still capping pathological remotes. Lower it for memory-sensitive deployments; raise it for clients that need
       *   to receive larger frames in one go.
       * @param autoPingInterval
-      *   If set, the backend sends ping frames at this interval to keep the connection alive through proxies.
+      *   If set to a positive, finite interval, the backend sends a ping frame at this interval to keep the connection alive through
+      *   proxies.
       * @param closeTimeout
-      *   Maximum time to wait for a clean close handshake before forcibly closing the connection.
+      *   Maximum time to wait for a clean close handshake before forcibly closing the connection: the queued frames and the Close frame
+      *   being written, then the peer's Close.
       * @param subprotocols
       *   HttpWebSocket subprotocols to advertise during the handshake (e.g. "graphql-transport-ws").
       */
@@ -133,15 +141,15 @@ object HttpWebSocket:
             Channel.initWith[Payload](32) { ch2to1 =>
                 AtomicRef.initWith(Absent: Maybe[(Int, String)]) { closeRef1 =>
                     AtomicRef.initWith(Absent: Maybe[(Int, String)]) { closeRef2 =>
-                        Fiber.Promise.init[Unit, Any].map { peerClosed1 =>
-                            Fiber.Promise.init[Unit, Any].map { peerClosed2 =>
+                        initPeerClosed.map { peerClosed1 =>
+                            initPeerClosed.map { peerClosed2 =>
                                 val doClose: (Int, String) => Unit < Async = (code, reason) =>
                                     closeRef1.set(Present((code, reason)))
                                         .andThen(closeRef2.set(Present((code, reason))))
-                                        .andThen(peerClosed1.completeUnit.unit)
-                                        .andThen(peerClosed2.completeUnit.unit)
                                         .andThen(WebSocketCodec.closeKeepingQueued(ch1to2))
                                         .andThen(WebSocketCodec.closeKeepingQueued(ch2to1))
+                                        .andThen(peerClosed1.completeUnit.unit)
+                                        .andThen(peerClosed2.completeUnit.unit)
                                 val ws1 = new HttpWebSocket(ch2to1, ch1to2, closeRef1, peerClosed1, doClose)
                                 val ws2 = new HttpWebSocket(ch1to2, ch2to1, closeRef2, peerClosed2, doClose)
                                 Sync.ensure {

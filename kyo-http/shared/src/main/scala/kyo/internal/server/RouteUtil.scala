@@ -278,6 +278,16 @@ private[kyo] object RouteUtil:
 
     // ==================== Server: decode request ====================
 
+    /** Decode the captures once, before choosing how to read a request body. The selected route adds its other fields to this builder. */
+    private[kyo] def decodePath(route: HttpRoute[?, ?, ?], captures: Dict[String, String])(using
+        Frame
+    ): Result[HttpException, DictBuilder[String, Any]] =
+        val builder = DictBuilder.init[String, Any]
+        val path    = route.request.path
+        if captures.isEmpty && path.isInstanceOf[HttpPath.Literal] then Result.succeed(builder)
+        else decodeCaptures(path, captures, builder, route.method.name, path).map(_ => builder)
+    end decodePath
+
     def decodeBufferedRequest[In, Out, S](
         route: HttpRoute[In, Out, S],
         pathCaptures: Dict[String, String],
@@ -287,27 +297,38 @@ private[kyo] object RouteUtil:
         path: String = "",
         methodOverride: Maybe[HttpMethod] = Absent
     )(using Frame): Result[HttpException, HttpRequest[In]] =
+        decodePath(route, pathCaptures).flatMap(builder =>
+            decodeBufferedRequest(route, builder, queryParam, headers, body, path, methodOverride)
+        )
+    end decodeBufferedRequest
+
+    def decodeBufferedRequest[In, Out, S](
+        route: HttpRoute[In, Out, S],
+        builder: DictBuilder[String, Any],
+        queryParam: Maybe[HttpUrl],
+        headers: HttpHeaders,
+        body: Span[Byte],
+        path: String,
+        methodOverride: Maybe[HttpMethod]
+    )(using Frame): Result[HttpException, HttpRequest[In]] =
         val ctxMethod = route.method.name
         val ctxUrl    = HttpUrl.fromUri(route.request.path.show)
         val fields    = route.request.fields
         val bodyField = findBodyField(fields)
         val hasParams = fields.size > (if bodyField.isDefined then 1 else 0)
-        val builder   = DictBuilder.init[String, Any]
 
-        decodeCaptures(route.request.path, pathCaptures, builder, ctxMethod, ctxUrl).flatMap { _ =>
-            val paramsResult =
-                if hasParams then decodeParamFields(fields, headers, queryParam, builder, ctxMethod, ctxUrl)
-                else Result.unit
-            paramsResult.flatMap { _ =>
-                bodyField match
-                    case Absent =>
-                        Result.succeed(buildRequest(route, headers, builder, path, queryParam, methodOverride))
-                    case Present(bf) =>
-                        decodeBufferedBodyValue(bf.contentType, body, headers, ctxMethod, ctxUrl).map { value =>
-                            discard(builder.add(bf.fieldName, value))
-                            buildRequest(route, headers, builder, path, queryParam, methodOverride)
-                        }
-            }
+        val paramsResult =
+            if hasParams then decodeParamFields(fields, headers, queryParam, builder, ctxMethod, ctxUrl)
+            else Result.unit
+        paramsResult.flatMap { _ =>
+            bodyField match
+                case Absent =>
+                    Result.succeed(buildRequest(route, headers, builder, path, queryParam, methodOverride))
+                case Present(bf) =>
+                    decodeBufferedBodyValue(bf.contentType, body, headers, ctxMethod, ctxUrl).map { value =>
+                        discard(builder.add(bf.fieldName, value))
+                        buildRequest(route, headers, builder, path, queryParam, methodOverride)
+                    }
         }
     end decodeBufferedRequest
 
@@ -321,27 +342,39 @@ private[kyo] object RouteUtil:
         path: String = "",
         methodOverride: Maybe[HttpMethod] = Absent
     )(using Frame): Result[HttpException, HttpRequest[In]] =
+        decodePath(route, pathCaptures).flatMap(builder =>
+            decodeStreamingRequest(route, builder, queryParam, headers, stream, maxPartSize, path, methodOverride)
+        )
+    end decodeStreamingRequest
+
+    def decodeStreamingRequest[In, Out, S](
+        route: HttpRoute[In, Out, S],
+        builder: DictBuilder[String, Any],
+        queryParam: Maybe[HttpUrl],
+        headers: HttpHeaders,
+        stream: Stream[Span[Byte], Async & Abort[HttpException]],
+        maxPartSize: Int,
+        path: String,
+        methodOverride: Maybe[HttpMethod]
+    )(using Frame): Result[HttpException, HttpRequest[In]] =
         val ctxMethod = route.method.name
         val ctxUrl    = HttpUrl.fromUri(route.request.path.show)
         val fields    = route.request.fields
         val bodyField = findBodyField(fields)
         val hasParams = fields.size > (if bodyField.isDefined then 1 else 0)
-        val builder   = DictBuilder.init[String, Any]
 
         validateStreamingMultipartBoundary(bodyField, headers, ctxMethod, ctxUrl).flatMap { _ =>
-            decodeCaptures(route.request.path, pathCaptures, builder, ctxMethod, ctxUrl).flatMap { _ =>
-                val paramsResult =
-                    if hasParams then decodeParamFields(fields, headers, queryParam, builder, ctxMethod, ctxUrl)
-                    else Result.unit
-                paramsResult.map { _ =>
-                    bodyField.foreach(bf =>
-                        discard(builder.add(
-                            bf.fieldName,
-                            decodeStreamBodyValue(bf.contentType, stream, headers, ctxMethod, ctxUrl, maxPartSize)
-                        ))
-                    )
-                    buildRequest(route, headers, builder, path, queryParam, methodOverride)
-                }
+            val paramsResult =
+                if hasParams then decodeParamFields(fields, headers, queryParam, builder, ctxMethod, ctxUrl)
+                else Result.unit
+            paramsResult.map { _ =>
+                bodyField.foreach(bf =>
+                    discard(builder.add(
+                        bf.fieldName,
+                        decodeStreamBodyValue(bf.contentType, stream, headers, ctxMethod, ctxUrl, maxPartSize)
+                    ))
+                )
+                buildRequest(route, headers, builder, path, queryParam, methodOverride)
             }
         }
     end decodeStreamingRequest
@@ -510,7 +543,7 @@ private[kyo] object RouteUtil:
         captures: Dict[String, String],
         builder: DictBuilder[String, Any],
         method: String,
-        url: HttpUrl
+        template: HttpPath[?]
     )(using Frame): Result[HttpException, Unit] =
         path match
             case _: HttpPath.Literal       => Result.unit
@@ -520,9 +553,9 @@ private[kyo] object RouteUtil:
                     case Present(raw) =>
                         c.codec.decode(raw)
                             .map(decoded => discard(builder.add(c.fieldName, decoded)))
-                            .mapFailure(e => HttpPathDecodeException(wireName, method, url.toString, e))
+                            .mapFailure(e => HttpPathDecodeException(wireName, method, HttpUrl.fromUri(template.show).toString, e))
                     case Absent =>
-                        Result.fail(HttpMissingFieldException(wireName, "path", method, url.toString))
+                        Result.fail(HttpMissingFieldException(wireName, "path", method, HttpUrl.fromUri(template.show).toString))
                 end match
             case r: HttpPath.Rest[?] =>
                 captures.get(r.fieldName) match
@@ -534,7 +567,9 @@ private[kyo] object RouteUtil:
                         Result.unit
                 end match
             case c: HttpPath.Concat[?, ?] =>
-                decodeCaptures(c.left, captures, builder, method, url).flatMap(_ => decodeCaptures(c.right, captures, builder, method, url))
+                decodeCaptures(c.left, captures, builder, method, template).flatMap(_ =>
+                    decodeCaptures(c.right, captures, builder, method, template)
+                )
     end decodeCaptures
 
     // ==================== Internal: param encoding ====================

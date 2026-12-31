@@ -13,12 +13,12 @@ import scala.annotation.tailrec
   * Binary layout (all offsets relative to raw bytes section start):
   *   - [0..1] flags: 2 bytes: bit 15 = HTTP/1.0, bits 8 to 14 = method ordinal, bits 0 to 7 = bit0=chunked, bit1=keepAlive,
   *     bit2=hasQuery, bit3=expectContinue, bit4=hasHost, bit5=multipleHost, bit6=emptyHost, bit7=upgrade
-  *   - [2..5] contentLength: 4 bytes big-endian (-1 if absent)
-  *   - [6..9] pathOff:2 + pathLen:2
-  *   - [10..13] queryOff:2 + queryLen:2 (0/0 if no query)
-  *   - [14..15] segmentCount: 2 bytes
-  *   - [16..16+segmentCount*4-1] per-segment (off:2 + len:2)
-  *   - [16+segCount*4..+1] headerCount: 2 bytes
+  *   - [2..9] contentLength: 8 bytes big-endian (-1 if absent)
+  *   - [10..13] pathOff:2 + pathLen:2
+  *   - [14..17] queryOff:2 + queryLen:2 (0/0 if no query)
+  *   - [18..19] segmentCount: 2 bytes
+  *   - [20..20+segmentCount*4-1] per-segment (off:2 + len:2)
+  *   - [20+segCount*4..+1] headerCount: 2 bytes
   *   - [+2..+headerCount*8-1] per-header (nameOff:2 + nameLen:2 + valOff:2 + valLen:2)
   *   - [rest] raw bytes — path, query, segment text, header names and values
   *
@@ -127,8 +127,7 @@ private[kyo] object ParsedRequest:
         def isUpgrade: Boolean = (readShort(self, 0) & 128) != 0
 
         /** Pre-parsed Content-Length (-1 if absent). */
-        def contentLength: Int =
-            readInt(self, 2)
+        def contentLength: Long = (readInt(self, 2).toLong << 32) | (readInt(self, 6).toLong & 0xffffffffL)
 
         /** Whether body bytes remain on the wire after the `inHand` bytes the parser took with the head (RFC 9112 section 6.3): a chunked
           * body, which only its decoder can end, or a Content-Length longer than what is in hand.
@@ -137,23 +136,23 @@ private[kyo] object ParsedRequest:
 
         /** Number of path segments. */
         def pathSegmentCount: Int =
-            readShort(self, 14)
+            readShort(self, 18)
 
         /** Computes the offset where raw bytes begin in the packed array. */
         private def rawBytesOffset: Int =
-            val segCount          = readShort(self, 14)
-            val headerCountOffset = 16 + segCount * 4
+            val segCount          = readShort(self, 18)
+            val headerCountOffset = 20 + segCount * 4
             val hdrCount          = readShort(self, headerCountOffset)
             headerCountOffset + 2 + hdrCount * 8
         end rawBytesOffset
 
         /** Checks if path segment `i` matches the given pre-encoded Segment via byte comparison. */
         def pathSegmentMatches(i: Int, segment: Segment): Boolean =
-            val segCount = readShort(self, 14)
+            val segCount = readShort(self, 18)
             if i < 0 || i >= segCount then false
             else
                 val base   = rawBytesOffset
-                val segIdx = 16 + i * 4
+                val segIdx = 20 + i * 4
                 val off    = readShort(self, segIdx)
                 val len    = readShort(self, segIdx + 2)
                 val segArr = segment.bytes
@@ -170,11 +169,11 @@ private[kyo] object ParsedRequest:
 
         /** Returns path segment `i` as a String (raw, not URL-decoded). 1 allocation. */
         def pathSegmentAsString(i: Int): String =
-            val segCount = readShort(self, 14)
+            val segCount = readShort(self, 18)
             if i < 0 || i >= segCount then ""
             else
                 val base                        = rawBytesOffset
-                val segIdx                      = 16 + i * 4
+                val segIdx                      = 20 + i * 4
                 val off                         = readShort(self, segIdx)
                 val len                         = readShort(self, segIdx + 2)
                 val arr                         = new Array[Byte](len)
@@ -207,7 +206,7 @@ private[kyo] object ParsedRequest:
           * Dot segments are already resolved by the parser, so no "." or ".." segment reaches here.
           */
         def restPathAsString(fromSegment: Int): String =
-            val segCount = readShort(self, 14)
+            val segCount = readShort(self, 18)
             if fromSegment < 0 || fromSegment >= segCount then ""
             else if fromSegment == segCount - 1 then pathSegmentAsStringDecoded(fromSegment)
             else
@@ -225,8 +224,8 @@ private[kyo] object ParsedRequest:
         /** Returns the full path as a String. 1 allocation. */
         def pathAsString: String =
             val base                        = rawBytesOffset
-            val off                         = readShort(self, 6)
-            val len                         = readShort(self, 8)
+            val off                         = readShort(self, 10)
+            val len                         = readShort(self, 12)
             val arr                         = new Array[Byte](len)
             @tailrec def copy(j: Int): Unit =
                 if j < len then
@@ -241,8 +240,8 @@ private[kyo] object ParsedRequest:
             if !hasQuery then Absent
             else
                 val base = rawBytesOffset
-                val off  = readShort(self, 10)
-                val len  = readShort(self, 12)
+                val off  = readShort(self, 14)
+                val len  = readShort(self, 16)
                 if len == 0 then Absent
                 else
                     val arr                         = new Array[Byte](len)
@@ -259,8 +258,8 @@ private[kyo] object ParsedRequest:
             if !hasQuery then Absent
             else
                 val base     = rawBytesOffset
-                val queryOff = readShort(self, 10)
-                val queryLen = readShort(self, 12)
+                val queryOff = readShort(self, 14)
+                val queryLen = readShort(self, 16)
                 if queryLen == 0 then Absent
                 else
                     val nameBytes = name.getBytes(StandardCharsets.UTF_8)
@@ -355,13 +354,13 @@ private[kyo] object ParsedRequest:
 
         /** Number of headers. */
         def headerCount: Int =
-            val segCount = readShort(self, 14)
-            readShort(self, 16 + segCount * 4)
+            val segCount = readShort(self, 18)
+            readShort(self, 20 + segCount * 4)
 
         /** Returns the name of header at index `i`. */
         def headerName(i: Int): String =
-            val segCount          = readShort(self, 14)
-            val headerCountOffset = 16 + segCount * 4
+            val segCount          = readShort(self, 18)
+            val headerCountOffset = 20 + segCount * 4
             val hdrCount          = readShort(self, headerCountOffset)
             if i < 0 || i >= hdrCount then ""
             else
@@ -381,8 +380,8 @@ private[kyo] object ParsedRequest:
 
         /** Returns the value of header at index `i`. */
         def headerValue(i: Int): String =
-            val segCount          = readShort(self, 14)
-            val headerCountOffset = 16 + segCount * 4
+            val segCount          = readShort(self, 18)
+            val headerCountOffset = 20 + segCount * 4
             val hdrCount          = readShort(self, headerCountOffset)
             if i < 0 || i >= hdrCount then ""
             else
@@ -402,8 +401,8 @@ private[kyo] object ParsedRequest:
 
         /** The request's headers, independent of this request's bytes. */
         def headers: HttpHeaders =
-            val segCount          = readShort(self, 14)
-            val headerCountOffset = 16 + segCount * 4
+            val segCount          = readShort(self, 18)
+            val headerCountOffset = 20 + segCount * 4
             val hdrCount          = readShort(self, headerCountOffset)
             if hdrCount == 0 then HttpHeaders.empty
             else

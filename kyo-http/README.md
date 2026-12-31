@@ -370,6 +370,8 @@ The convenience handlers above cover the most common case of response-only strea
 
 A streamed request body reads directly from the connection once, regardless of whether the request uses `Content-Length` or `Transfer-Encoding: chunked`: every run shares the same read position, so a second run after the body has been drained returns empty. A filter that inspects a streamed request body before calling the handler (for example, verifying a signature) must buffer the bytes and pass them along or replace the body field.
 
+The server applies `maxContentLength` to buffered request bodies after selecting the route by path, including typed captures. Streaming routes can accept a `Content-Length` up to `Long.MaxValue` without allocating a buffer of that size. Apply any upload limit in the handler. While the handler processes a chunk, a decoder waiting for more bytes does not count as an idle client. The idle timeout applies when the handler waits for those bytes.
+
 ### Configuration
 
 `HttpServerConfig` controls binding options like port, host, and content limits:
@@ -892,7 +894,7 @@ Some protocols outlive a single request/response: WebSockets carry a long-lived 
 
 ### WebSockets
 
-A `HttpWebSocket` is a bidirectional message handle that follows Kyo's `Channel` vocabulary: `put` sends a frame, `take` receives one, and `stream` yields all inbound frames until the connection closes. Messages are `HttpWebSocket.Payload` values, either `Payload.Text(String)` or `Payload.Binary(Span[Byte])`. Backpressure is built in: when the outbound buffer is full, `put` suspends; when the inbound buffer is full, the backend pauses network reads.
+An `HttpWebSocket` follows Kyo's `Channel` vocabulary. Use `put` to send a message, `take` to receive one, and `stream` to read messages until the connection closes. Both clients and servers reassemble fragments before decoding text, handle control frames between fragments, and enforce `maxFrameSize` on the complete message. Messages are `HttpWebSocket.Payload` values, either `Payload.Text(String)` or `Payload.Binary(Span[Byte])`. Backpressure is built in: when the outbound buffer is full, `put` suspends; when the inbound buffer is full, the backend pauses network reads.
 
 Open a client connection with `HttpClient.webSocket`. The connection closes when the supplied function returns:
 
@@ -906,11 +908,16 @@ val chat =
     }
 ```
 
-Serve one with `HttpHandler.webSocket`. The handler receives the upgrade request (useful for auth, cookies, or subprotocol negotiation) and the connection handle, and runs for the lifetime of the connection:
+Serve one with `HttpHandler.webSocket`. The server requires an HTTP/1.1 GET without a request body and checks the WebSocket key before calling `accept`. Server filters and the optional `accept` callback run before the server sends HTTP 101. To reject the upgrade, call `HttpResponse.halt` with an HTTP response. Only accepted requests reach the session handler, which receives the request and connection handle. This example checks a browser's origin.
 
 ```scala
 val echo =
-    HttpHandler.webSocket("chat") { (req, ws) =>
+    HttpHandler.webSocket(
+        "chat",
+        accept = req =>
+            if req.headers.get("Origin").contains("https://chat.example.com") then Kyo.unit
+            else HttpResponse.halt(HttpResponse.forbidden)
+    ) { (req, ws) =>
         ws.stream.foreach { frame =>
             frame match
                 case HttpWebSocket.Payload.Text(data)   => ws.put(HttpWebSocket.Payload.Text(data))
@@ -923,14 +930,13 @@ Call `ws.close(code, reason)` to initiate a close handshake (defaults to code `1
 
 WebSocket-specific failures are represented by `HttpWebSocketException`. A server that answers the upgrade with any status other than 101 fails the client with `HttpWebSocketHandshakeException`, carrying the URL (without its query) and that status; an answer that is not an HTTP/1.x status line, or a 101 with a wrong `Sec-WebSocket-Accept` or an unoffered subprotocol, is an `HttpProtocolException`. A client filter or `Halt` that rejects the upgrade surfaces `HttpStatusException`.
 
-Caution: the backend does not close the outbound channel when the peer goes away. If you compose separate sender and receiver fibers, include `ws.onPeerClose` in the race or those fibers hang when the peer closes the connection:
+When the peer closes, new sends fail with `Closed`. On a graceful shutdown, the writer drains queued messages before sending Close. The session waits up to `closeTimeout` for the drain and the peer's reply. Race work that waits on other resources against `ws.onPeerClose` to stop it on disconnect. Interrupting a wait leaves other and future waits intact.
 
 ```scala
 val session =
     HttpClient.webSocket("wss://chat.example.com/room") { ws =>
         val sender   = ws.put(HttpWebSocket.Payload.Text("ping"))
         val receiver = ws.stream.foreach(_ => ())
-        // onPeerClose must be in the race, or sender/receiver hang on peer close
         Async.race(sender, receiver, ws.onPeerClose).unit
     }
 ```
