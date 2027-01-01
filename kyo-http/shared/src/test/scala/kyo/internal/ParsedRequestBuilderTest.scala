@@ -281,11 +281,11 @@ class ParsedRequestBuilderTest extends kyo.BaseHttpTest:
             // Layout verification via ParsedRequest high-level API:
             // - method at flags high byte = ordinal 1 = POST
             assert(req.method == HttpMethod.POST)
-            // - contentLength at bytes [2..5]
+            // - contentLength at bytes [2..9]
             assert(req.contentLength == 42)
-            // - pathAsString reads from [6..9] + rawBytes
+            // - pathAsString reads from [10..13] + rawBytes
             assert(req.pathAsString == pathStr)
-            // - headerCount at [16 + segCount*4 .. +1], here segCount=0, so offset 16
+            // - headerCount at [20 + segCount*4 .. +1], here segCount=0, so offset 20
             assert(req.headerCount == 1)
             assert(req.headerName(0) == "Host")
             assert(req.headerValue(0) == "localhost")
@@ -315,13 +315,13 @@ class ParsedRequestBuilderTest extends kyo.BaseHttpTest:
             assert(req.isUpgrade == false)
         }
 
-        // Test 15: Build encodes headerCount at correct position: offset 16 + segCount*4
-        "build places header count at offset 16 + segCount*4" in {
+        // Test 15: Build encodes headerCount at correct position: offset 20 + segCount*4
+        "build places header count at offset 20 + segCount*4" in {
             val builder   = new ParsedRequestBuilder()
             val pathBytes = "/".getBytes(StandardCharsets.UTF_8)
             builder.setMethod(0)
             builder.setPath(pathBytes, 0, pathBytes.length)
-            // Add 3 path segments — header count offset moves to 16 + 3*4 = 28
+            // Add 3 path segments. Header count offset moves to 20 + 3*4 = 32
             val seg = "x".getBytes(StandardCharsets.UTF_8)
             builder.addPathSegment(seg, 0, 1)
             builder.addPathSegment(seg, 0, 1)
@@ -453,26 +453,26 @@ class ParsedRequestBuilderTest extends kyo.BaseHttpTest:
         }
 
         // Test 19: setContentLength with positive value — encoded big-endian at offset 2
-        "setContentLength encodes positive value big-endian at bytes [2..5]" in {
+        "setContentLength encodes positive value big-endian at bytes [2..9]" in {
             val builder   = new ParsedRequestBuilder()
             val pathBytes = "/".getBytes(StandardCharsets.UTF_8)
             builder.setMethod(0)
             builder.setPath(pathBytes, 0, pathBytes.length)
-            builder.setContentLength(0x01020304)
+            builder.setContentLength(0x0102030405060708L)
             val req = builder.build()
-            // Verify via ParsedRequest.contentLength which reads big-endian int at offset 2
-            assert(req.contentLength == 0x01020304)
+            // Verify via ParsedRequest.contentLength which reads big-endian Long at offset 2
+            assert(req.contentLength == 0x0102030405060708L)
         }
 
-        // Test 20: setContentLength(-1) encodes as 0xFFFFFFFF
-        "setContentLength(-1) encodes as 0xFFFFFFFF (all ones, absent sentinel)" in {
+        // Test 20: setContentLength(-1) encodes as 0xFFFFFFFFFFFFFFFF
+        "setContentLength(-1) encodes as 0xFFFFFFFFFFFFFFFF (all ones, absent sentinel)" in {
             val builder   = new ParsedRequestBuilder()
             val pathBytes = "/".getBytes(StandardCharsets.UTF_8)
             builder.setMethod(0)
             builder.setPath(pathBytes, 0, pathBytes.length)
             builder.setContentLength(-1)
             val req = builder.build()
-            // -1 as a signed 32-bit int is 0xFFFFFFFF
+            // -1 as a signed 64-bit integer is 0xFFFFFFFFFFFFFFFF
             assert(req.contentLength == -1)
 
             // Also verify the default (no setContentLength call) is also -1

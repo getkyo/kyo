@@ -72,7 +72,9 @@ def echo(conn: Connection): Maybe[Span[Byte]] < (Async & Abort[Closed]) =
     }
 ```
 
-`close()` releases the connection; `isOpen` reports whether it is still live. The caller closes every connection it opens.
+The caller closes every connection it opens. `close()` begins graceful shutdown and `isOpen` becomes false. Queued writes continue to drain in order until they reach the OS, the write fails, or the peer stops making progress for `closeFlushGrace`. Calling `close()` again leaves the drain running.
+
+Await `conn.released.safe.get` for local socket release. This does not confirm delivery to the peer. To enforce a deadline, time out that wait, call `conn.abort()` to discard outstanding writes, then await the same signal again. Interrupting a wait leaves the signal available to other callers.
 
 When the peer closes, `inbound` completes. At that point `status` reports how the stream ended. For a TLS connection this separates an orderly close, where the peer sent its authenticated `close_notify` before the TCP FIN (`Status.CleanClose`), from a `Status.Truncated` end, where the connection dropped with a bare FIN and no `close_notify`. A plaintext connection has no `close_notify` exchange, so its status stays `Status.Active` through every close, its own and its peer's. The posix and NIO transports drive the TLS record layer themselves and report the reason; the Node transport delegates TLS to Node, which surfaces a clean close and a truncation identically, so there every close reads `Status.Active`. A caller that frames a stream by its close reads the transport's `reportsTlsCloseReason` to know whether `Active` at the close means "nothing observed" or "no `close_notify`".
 

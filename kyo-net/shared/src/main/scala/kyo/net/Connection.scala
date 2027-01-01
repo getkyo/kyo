@@ -22,8 +22,23 @@ abstract class Connection:
     /** Returns whether the connection is still open. Non-blocking. */
     def isOpen(using AllowUnsafe): Boolean
 
-    /** Close the connection. Closes channels and the underlying socket. Synchronous, idempotent. */
+    /** Begin graceful shutdown. Reject new writes and drain accepted spans in order, including bytes buffered by the driver.
+      * A write failure, [[abort]] or a full [[NetConfig.closeFlushGrace]] window without progress can discard the remaining bytes.
+      * Returns immediately. Repeated calls leave the drain in progress. Await [[released]] for completion.
+      */
     def close()(using AllowUnsafe, Frame): Unit
+
+    /** Stop without waiting for the peer to read. Also cuts short a graceful [[close]] already in progress. Idempotent.
+      * Bytes already accepted by the OS may still reach the peer. This does not request a TCP reset.
+      */
+    def abort()(using AllowUnsafe, Frame): Unit
+
+    /** Completes when local teardown has released the socket, including any deferred driver work. It does not certify peer delivery.
+      * A caller can put a deadline on `released.safe.get`, call [[abort]] on timeout, then await the same signal again.
+      * Interrupting a waiter does not affect other waiters. For STARTTLS, detaching ends this connection's ownership of the
+      * socket. Observe the upgraded connection for its subsequent release. Process-owned stdio descriptors are never closed.
+      */
+    def released(using AllowUnsafe): Fiber.Unsafe[Unit, Any]
 
     /** Fiber that completes when this connection begins closing: `close()` wins the close, or a peer FIN / read-error / write-error teardown
       * reaches the connection's internal close. Never consumes inbound/outbound bytes, so an observer built on it steals no buffered data, and

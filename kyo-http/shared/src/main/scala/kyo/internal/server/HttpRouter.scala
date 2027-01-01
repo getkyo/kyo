@@ -55,6 +55,8 @@ final private[kyo] class HttpRouter private (
     /** Accessor: returns the capture wire names for the matched route. */
     def captureNames(lookup: RouteLookup): Span[String] = captureWireNames(lookup.endpointIdx)
 
+    def hasNextCandidate(lookup: RouteLookup): Boolean = nextCandidates(lookup.endpointIdx) >= 0
+
     /** Point `lookup` at the next route registered for the same node and method,
       * returning false when there is none.
       *

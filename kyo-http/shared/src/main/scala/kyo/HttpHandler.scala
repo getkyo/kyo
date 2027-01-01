@@ -43,19 +43,19 @@ sealed abstract class HttpHandler[In, Out, +E](val route: HttpRoute[In, Out, E])
       * In, Out, E through `this`. Used by the server dispatch to serve requests without type erasure issues.
       */
     final private[kyo] def serveBuffered(
-        pathCaptures: Dict[String, String],
+        pathFields: DictBuilder[String, Any],
         queryParam: Maybe[HttpUrl],
         headers: HttpHeaders,
         body: Span[Byte],
         path: String,
         method: HttpMethod
     )(using Frame): Result[HttpException, HttpResponse[Out] < (Async & Abort[E | HttpResponse.Halt])] =
-        internal.server.RouteUtil.decodeBufferedRequest(route, pathCaptures, queryParam, headers, body, path, Present(method))
+        internal.server.RouteUtil.decodeBufferedRequest(route, pathFields, queryParam, headers, body, path, Present(method))
             .map(request => this(request))
 
     /** Decode a streaming request from raw wire data and invoke the handler. */
     final private[kyo] def serveStreaming(
-        pathCaptures: Dict[String, String],
+        pathFields: DictBuilder[String, Any],
         queryParam: Maybe[HttpUrl],
         headers: HttpHeaders,
         body: Stream[Span[Byte], Async & Abort[HttpException]],
@@ -63,7 +63,7 @@ sealed abstract class HttpHandler[In, Out, +E](val route: HttpRoute[In, Out, E])
         path: String,
         method: HttpMethod
     )(using Frame): Result[HttpException, HttpResponse[Out] < (Async & Abort[E | HttpResponse.Halt])] =
-        internal.server.RouteUtil.decodeStreamingRequest(route, pathCaptures, queryParam, headers, body, maxPartSize, path, Present(method))
+        internal.server.RouteUtil.decodeStreamingRequest(route, pathFields, queryParam, headers, body, maxPartSize, path, Present(method))
             .map(request => this(request))
 
     /** Encode a successful response to wire format using RouteUtil callbacks, failing with [[HttpCookieException]] on a cookie field the
@@ -88,10 +88,28 @@ end HttpHandler
 final private[kyo] class WebSocketHttpHandler(
     route: HttpRoute[Any, Any, Nothing],
     private[kyo] val wsHandler: (HttpRequest[Any], HttpWebSocket) => Unit < (Async & Abort[Closed]),
-    private[kyo] val wsConfig: HttpWebSocket.Config
+    private[kyo] val wsConfig: HttpWebSocket.Config,
+    accept: HttpRequest[Any] => Unit < (Async & Abort[HttpResponse.Halt]),
+    filter: HttpFilter.Passthrough[Nothing] = HttpFilter.noop
 ) extends HttpHandler[Any, Any, Nothing](route):
+    def filtered(outer: HttpFilter.Passthrough[Nothing]): WebSocketHttpHandler =
+        new WebSocketHttpHandler(route, wsHandler, wsConfig, accept, outer.andThen(filter))
+
+    // Carry the request passed to next through the response filters. A filter can still halt after next returns,
+    // so the dispatch must wait for the entire chain before committing the upgrade.
+    def handshake(request: HttpRequest[Any])(using
+        Frame
+    ): HttpResponse["upgradeRequest" ~ HttpRequest[Any]] < (Async & Abort[HttpResponse.Halt]) =
+        filter(
+            request,
+            req =>
+                // Filters can wrap a refusal, but a malformed handshake must not consume an application's one-time ticket.
+                if !internal.websocket.WebSocketCodec.validKey(req.headers) then HttpResponse.halt(HttpResponse.badRequest)
+                else accept(req).andThen(HttpResponse(HttpStatus.SwitchingProtocols).addField("upgradeRequest", req))
+        )
+
     def apply(request: HttpRequest[Any])(using Frame) =
-        HttpResponse(HttpStatus.SwitchingProtocols)
+        handshake(request).map(res => HttpResponse(res.status, res.headers, Record.empty))
 end WebSocketHttpHandler
 
 object HttpHandler:
@@ -115,8 +133,8 @@ object HttpHandler:
         if filter eq HttpFilter.noop then handler
         else
             handler match
-                case _: WebSocketHttpHandler => handler
-                case h                       =>
+                case ws: WebSocketHttpHandler => ws.filtered(filter)
+                case h                        =>
                     new HttpHandler[In, Out, E](h.route):
                         def apply(request: HttpRequest[In])(using Frame) =
                             filter(request, h.apply)
@@ -127,20 +145,20 @@ object HttpHandler:
         handler: HttpHandler[In, Out, E],
         addHeaders: Seq[(String, String)]
     ): HttpHandler[In, Out, E] =
-        val h = handler
-        new HttpHandler[In, Out, E](h.route):
-            private def applyHeaders[F](response: HttpResponse[F]): HttpResponse[F] =
-                addHeaders.foldLeft(response)((r, kv) => r.addHeader(kv._1, kv._2))
-            end applyHeaders
+        withFilter(
+            handler,
+            new HttpFilter.Passthrough[Nothing]:
+                private def applyHeaders[F](response: HttpResponse[F]): HttpResponse[F] =
+                    addHeaders.foldLeft(response)((r, kv) => r.addHeader(kv._1, kv._2))
 
-            def apply(request: HttpRequest[In])(using Frame) =
-                h(request).handle(Abort.run[HttpResponse.Halt]).map {
-                    case kyo.Result.Success(response) =>
-                        applyHeaders(response)
-                    case kyo.Result.Failure(halt) =>
-                        Abort.fail(HttpResponse.Halt(applyHeaders(halt.response)))
-                }
-        end new
+                def apply[I, O, E2, S](
+                    request: HttpRequest[I],
+                    next: HttpRequest[I] => HttpResponse[O] < (S & Async & Abort[E2 | HttpResponse.Halt])
+                )(using Frame): HttpResponse[O] < (S & Async & Abort[E2 | HttpResponse.Halt]) =
+                    Abort.recover[HttpResponse.Halt](halt => HttpResponse.halt(applyHeaders(halt.response)))(
+                        next(request).map(applyHeaders)
+                    )
+        )
     end wrapHeaders
 
     // ==================== Convenience helpers ====================
@@ -357,19 +375,30 @@ object HttpHandler:
 
     // ==================== HttpWebSocket methods ====================
 
-    /** Creates a HttpWebSocket endpoint at the given path. The handler function receives the upgrade request (for auth, cookies,
-      * subprotocol negotiation) and a HttpWebSocket handle. The handler runs for the lifetime of the connection — when it returns, the
-      * connection closes.
-      */
+    /** Creates a WebSocket endpoint. The session starts after the server sends 101 and closes when `f` returns. */
     def webSocket(path: String)(
         f: (HttpRequest[Any], HttpWebSocket) => Unit < (Async & Abort[Closed])
     )(using Frame): HttpHandler[Any, Any, Nothing] =
-        new WebSocketHttpHandler(HttpRoute.getRaw(path), f, HttpWebSocket.Config())
+        webSocket(path, HttpWebSocket.Config())(f)
 
-    /** Creates a HttpWebSocket endpoint with custom configuration. */
+    /** Creates a WebSocket endpoint with custom configuration. */
     def webSocket(path: String, config: HttpWebSocket.Config)(
         f: (HttpRequest[Any], HttpWebSocket) => Unit < (Async & Abort[Closed])
     )(using Frame): HttpHandler[Any, Any, Nothing] =
-        new WebSocketHttpHandler(HttpRoute.getRaw(path), f, config)
+        webSocket(path, config, _ => Kyo.unit)(f)
+
+    /** Checks the request before upgrading. Call `HttpResponse.halt(response)` in `accept` to refuse the handshake without running `f`. */
+    def webSocket(path: String, accept: HttpRequest[Any] => Unit < (Async & Abort[HttpResponse.Halt]))(
+        f: (HttpRequest[Any], HttpWebSocket) => Unit < (Async & Abort[Closed])
+    )(using Frame): HttpHandler[Any, Any, Nothing] =
+        webSocket(path, HttpWebSocket.Config(), accept)(f)
+
+    /** Runs `accept` inside the server filters before sending 101. A halt sends the HTTP response and skips the session.
+      * On success, `f` receives the same filtered request and the upgraded socket.
+      */
+    def webSocket(path: String, config: HttpWebSocket.Config, accept: HttpRequest[Any] => Unit < (Async & Abort[HttpResponse.Halt]))(
+        f: (HttpRequest[Any], HttpWebSocket) => Unit < (Async & Abort[Closed])
+    )(using Frame): HttpHandler[Any, Any, Nothing] =
+        new WebSocketHttpHandler(HttpRoute.getRaw(path), f, config, accept)
 
 end HttpHandler

@@ -11,7 +11,6 @@ import kyo.net.NetConnectionIoException
 import kyo.net.NetErrno
 import kyo.net.NetException
 import kyo.net.internal.TlsEngine
-import kyo.net.internal.transport.IoDriver
 import kyo.net.internal.transport.ReadOutcome
 import kyo.net.internal.transport.WriteResult
 import kyo.net.internal.util.GrowableByteBuffer
@@ -150,7 +149,7 @@ final private[net] class PollerIoDriver private[posix] (
     // already holds (the queued closure via the single-consumer engineQueue drain; the terminal exit's own attempt because it IS the
     // poll-loop carrier, sequenced after the maps' last legitimate access).
     closeTeardownClaim: AtomicBoolean.Unsafe
-) extends IoDriver[PosixHandle], TlsEngineIo:
+) extends PosixIoDriver, TlsEngineIo:
 
     import PollerIoDriver.PendingWritable
     import PollerIoDriver.Registration
@@ -984,7 +983,8 @@ final private[net] class PollerIoDriver private[posix] (
 
     def write(handle: PosixHandle, data: Span[Byte], offset: Int)(using AllowUnsafe): WriteResult =
         inline given Frame = Frame.internal
-        if data.isEmpty || offset >= data.size then WriteResult.Done
+        if handle.abortWrites then WriteResult.Error
+        else if data.isEmpty || offset >= data.size then WriteResult.Done
         else if handle.unsentTailBytes >= PosixHandle.WriteTailHighWater then
             // Write-backpressure bound (CWE-400): the TLS write tail (pendingCipher) has reached the high-water mark because the peer is not draining
             // it fast enough. Do NOT encrypt and append more (which would grow the tail without limit toward OOM); report TailPartial so the WritePump
@@ -1125,7 +1125,7 @@ final private[net] class PollerIoDriver private[posix] (
             // A failed acquire means the handle was closed before this op got a turn (or this op was stranded and force-discharged by a
             // terminal sweep): silently skip the write rather than touching the (possibly freed) engine/buffers. The caller already saw
             // Done; there is no return path left to report this once the op is queued.
-            if handle.beginWrite() then
+            if !handle.abortWrites && handle.beginWrite() then
                 try
                     // Encrypt the plaintext through the shared engine loop, appending each drained ciphertext chunk to the pending tail; then
                     // send as much of the tail as the socket accepts (the poller's inline-send flush). The engine loop is shared with the
@@ -1180,7 +1180,7 @@ final private[net] class PollerIoDriver private[posix] (
             case Present(buf) =>
                 val flags    = PosixConstants.MSG_NOSIGNAL
                 var continue = true
-                while continue && handle.pendingCipherSent < buf.size do
+                while continue && !handle.abortWrites && handle.pendingCipherSent < buf.size do
                     val unsentLen = buf.size - handle.pendingCipherSent
                     val mirror    = flushMirrorFor(handle, unsentLen)
                     // Copy the unsent region element-wise into the reused mirror (no per-syscall copyOfRange + fromArray).
@@ -1217,7 +1217,7 @@ final private[net] class PollerIoDriver private[posix] (
                     else handle.pendingCipherSent += sent   // strictly-positive progress; the loop terminates
                     end if
                 end while
-                if handle.pendingCipherSent >= buf.size then
+                if handle.abortWrites || handle.pendingCipherSent >= buf.size then
                     // Fully drained (or the tail was discarded on a hard error, leaving size 0): reset so the next write starts clean and a
                     // later flush sees nothing pending.
                     buf.reset()
@@ -1255,7 +1255,7 @@ final private[net] class PollerIoDriver private[posix] (
       * already pending, an append that adds more bytes does NOT arm a second writable, because the already-pending flush re-submits a
       * [[flushPending]] that sends the unsent region (which now includes the appended bytes). On the writable readiness the completion callback
       * re-submits a fresh engine op that re-acquires the write guard (beginWrite), so the guard is never held across the awaitWritable suspension:
-      * a slow peer cannot block a deferred engine free. A close/cancel fails the writable promise, whose Failure/Panic branch only clears the arm
+      * a slow peer cannot block a deferred engine free. A close/cancel fails the writable promise, whose Failure/Panic branch wakes any drain or parked writer, clears the arm
       * flag and never touches the (possibly freed) pending buffer.
       */
     private def armWritableForFlush(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
@@ -1273,8 +1273,12 @@ final private[net] class PollerIoDriver private[posix] (
                             end try
                     }
                 case _ =>
-                    // Close / cancel failed the promise: bail without re-touching the (possibly freed) pending state.
-                    handle.flushReArmPending = false
+                    // A terminal writable error has no subsequent flush to wake a drain or a parked write.
+                    handle.abortWrites = true
+                    submitEngineOp { () =>
+                        handle.flushReArmPending = false
+                        handle.failPendingWrites(Closed(handleLabel(handle), handle.createdAt, "write failed"))
+                    }
             }
             // Arm SOCKET write-readiness directly: the flush re-arm needs the kernel-send-buffer-has-room signal so it can send more of the tail.
             // It must NOT go through the tail-aware public awaitWritable, whose tail-bound branch would mis-route this flush promise into the
@@ -1370,7 +1374,7 @@ final private[net] class PollerIoDriver private[posix] (
     private def claimAndDeferFdClose(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
         if handle.readFd == handle.writeFd && handle.claimFdClose() then
             discard(sockets.shutdown(handle.readFd, PosixConstants.SHUT_RDWR))
-            handle.fdCloseSink = Present(() => discard(takeNow(sockets.close(handle.readFd))))
+            handle.fdCloseSink = Present(() => handle.closeSocket(sockets))
     end claimAndDeferFdClose
 
     /** Run the plaintext (non-close_notify) fd close under a deferred-close guard hold, mirroring [[IoUringDriver.registerDeferredClose]]. The
@@ -1410,12 +1414,14 @@ final private[net] class PollerIoDriver private[posix] (
       */
     private def dischargeClose(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
         if pendingCloses.remove(handle) then
-            handle.tls.foreach { engine =>
-                if handle.beginWrite() then
-                    try shutdownTls(handle, engine)
-                    finally discard(handle.endWrite())
-                    end try
-            }
+            if !handle.abortWrites then
+                handle.tls.foreach { engine =>
+                    if handle.beginWrite() then
+                        try shutdownTls(handle, engine)
+                        finally discard(handle.endWrite())
+                        end try
+                }
+            end if
             // Shut the fd down (not close it) right after the (attempted) alert flush, so the FIN follows the close_notify on the wire when
             // both run; see claimAndDeferFdClose for why the real close is deferred instead of run here. Both the fd shutdown/credit install and
             // the resource-free request run under the deferred-close guard hold so no concurrent carrier can terminalize the guard between the
@@ -1435,6 +1441,10 @@ final private[net] class PollerIoDriver private[posix] (
             dischargeClose(it.next())
         end while
     end sweepPendingCloses
+
+    override def awaitWriteDrain(handle: PosixHandle, drained: () => Unit)(using AllowUnsafe, Frame): Unit =
+        if handle.tls.isEmpty || handle.unsentTailBytes == 0 then drained()
+        else submitEngineOp(() => if terminal.get() then drained() else handle.awaitWriteDrain(drained))
 
     def closeHandle(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
         // Close path: the fd will be closed below. The OS auto-removes kqueue filters on close, so EV_DELETE is unnecessary and dangerous
@@ -1515,6 +1525,7 @@ final private[net] class PollerIoDriver private[posix] (
         pendingReads.clear()
         pendingWritables.foreach { (_, entry) =>
             entry.promise.completeDiscard(Result.fail(closed))
+            entry.handle.failPendingWrites(closed)
         }
         pendingWritables.clear()
         pendingAccepts.foreach { (_, h) =>

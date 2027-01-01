@@ -63,13 +63,8 @@ end PosixIoBackend
 
 private[net] object PosixIoBackend:
 
-    /** Exercise the BUNDLED posix shim read-only against the probe fd the libc gate just produced, so a readiness backend whose syscall
-      * exists but whose shim was never staged demotes HERE instead of at the first connection.
-      *
-      * The libc gate alone is dishonest on exactly the host that matters: `epoll_create1` and `kqueue` come from libc and are present
-      * regardless of what the build bundled, so the backend reported available, won selection over the floor, and then died per connection
-      * inside `prepareClientSocket`, past the point any fallback could engage. `kyo_posix_get_flags` is the same bundled
-      * `kyonet_posix_uring` library the data path calls, so touching it here is what makes the probe cover the whole dependency set.
+    /** Exercise the bundled posix shim read-only against the probe fd the gate just produced, so a shim that cannot operate on an fd
+      * demotes the backend HERE instead of at the first connection's `prepareClientSocket`.
       *
       * READ-ONLY (`fcntl(fd, F_GETFL, 0)`, no `F_SETFL`) because this file is shared with floor-less Native: a probe must never mutate the
       * fd it borrows, and a host where the only readiness backend is demoted has nothing below it to fall to.
@@ -82,8 +77,8 @@ private[net] object PosixIoBackend:
             CapabilityOutcome.Unavailable("the bundled posix shim could not read the probe fd's file-status flags")
         else CapabilityOutcome.Available
 
-    /** The readiness backends' shared probe body: open the OS's readiness descriptor through libc, exercise the bundled shim on it, and close
-      * it. The close sits in a `finally` so a shim load that throws on the demotion path does not leak the descriptor it borrowed.
+    /** The readiness backends' shared probe body: open the OS's readiness descriptor through the bundled shim, exercise the shim on it,
+      * and close it. The close sits in a `finally` so a shim load that throws on the demotion path does not leak the descriptor it borrowed.
       */
     private[backend] def probeReadiness(openGate: => Int, gate: String)(using AllowUnsafe): CapabilityOutcome =
         val fd = openGate
@@ -94,9 +89,8 @@ private[net] object PosixIoBackend:
         end if
     end probeReadiness
 
-    /** The dependency set both readiness backends load: libc (the gate syscall and the close both come from `SocketBindings`' library id,
-      * which is the same "c" the epoll and kqueue bindings declare) and then the bundled shim the data path needs. Bundled native last, the
-      * order [[CapabilityDescriptor.libraryIds]] requires.
+    /** The dependency set both readiness backends load: libc (the probe's `close` comes from `SocketBindings`) and then the bundled shim,
+      * which carries the gate syscall and the data path. Bundled native last, the order [[CapabilityDescriptor.libraryIds]] requires.
       */
     private[backend] val readinessLibraryIds: Chunk[String] = Chunk(SocketBindings.library, PosixShimBindings.library)
 

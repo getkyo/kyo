@@ -69,7 +69,7 @@ class HttpSecurityServerTest extends BaseHttpTest:
     ): A < (Async & Abort[Any]) =
         Sync.Unsafe.defer {
             kyo.net.NetPlatform.transport.connect(host, port).safe.get.map { conn =>
-                f(conn).map(a => Sync.Unsafe.defer(conn.close()).andThen(a))
+                Sync.ensure(Sync.Unsafe.defer(conn.close()))(f(conn))
             }
         }
 
@@ -133,72 +133,20 @@ class HttpSecurityServerTest extends BaseHttpTest:
             }
         }
 
-    /** Send raw bytes over TCP to host:port and read the WHOLE response as a string, draining spans until the peer closes or a read
-      * finds no more data within the idle budget. The status line, headers and body can arrive in separate reads, so a single take
-      * would capture only the leading span.
-      *
-      * Returns the concatenated response, or the empty string when the server answered nothing (a close or timeout with no bytes). An
-      * empty result is not by itself proof of rejection; `assertRejected` treats it as a failure, not a pass.
+    /** These exchanges each expect one Content-Length framed response. Await its frame even when the status line and
+      * body arrive separately. A first-read timer can expire under load, and an idle gap cannot establish completeness.
       */
     def sendRawBytes(host: String, port: Int, raw: Array[Byte])(using Frame): String < (Async & Abort[Any]) =
-        Sync.Unsafe.defer {
-            val transport = kyo.net.NetPlatform.transport
-            val fiber     = transport.connect(host, port)
-            Abort.run[Closed](fiber.safe.get).map {
-                case Result.Success(conn) =>
-                    val payload = Span.fromUnsafe(raw)
-                    // Write the malicious request
-                    Abort.run[Closed](conn.outbound.safe.put(payload)).map { _ =>
-                        // Read the WHOLE response, not just the first span. The status line, headers and body can arrive in
-                        // separate reads (they reliably split on a loaded CI runner, coalesce locally), so a single take would
-                        // capture only the leading span and miss a body a later span carries. Drain spans until the peer closes
-                        // or a read finds no more data within the idle budget; the first read's longer budget covers the server's
-                        // processing latency, so no upfront fixed sleep is needed.
-                        def drain(acc: String, n: Int): String < (Async & Abort[Any]) =
-                            if n >= 64 then acc
-                            else
-                                // A generous first-read budget covers server latency; a shorter per-span idle budget bounds the tail
-                                // wait once bytes are flowing (only a keep-alive response with no close pays it). ISO-8859-1 is
-                                // byte-preserving, so concatenating per-span decodes can never corrupt a boundary the way a split
-                                // multibyte UTF-8 sequence would (matches sendStaged).
-                                val budget = if n == 0 then 2.seconds else 1.second
-                                Abort.run[Any](Async.timeout(budget)(Abort.run[Closed](conn.inbound.safe.take))).map {
-                                    case Result.Success(Result.Success(data)) =>
-                                        drain(acc + new String(data.toArray, "ISO-8859-1"), n + 1)
-                                    case _ =>
-                                        // Peer close, idle timeout, or error: the response is complete. Empty acc means the
-                                        // server answered nothing (a close or timeout with no bytes), which assertRejected
-                                        // rejects as no proof of refusal.
-                                        acc
-                                }
-                        drain("", 0).map { response =>
-                            Sync.Unsafe.defer(conn.close()).andThen(response)
-                        }
-                    }
-                case _ => "" // connection failed
-            }
+        withRawConnection(host, port) { conn =>
+            conn.outbound.safe.put(Span.fromUnsafe(raw)).andThen(readOneResponse(conn, ""))
         }
 
-    /** Checks that the server answered a malformed request with 400.
-      *
-      * An empty read is NOT accepted as a rejection. `sendRawBytes` returns "" for a closed connection, a timeout AND a
-      * failed connect alike, so treating silence as success would mean these tests could not fail for any infrastructure
-      * reason: a server that never started would pass every one of them. Requiring the status also pins the behavior that
-      * makes silence unnecessary, since a peer that is refused is told so (RFC 9112 section 6.3) rather than left to infer
-      * it from a disconnect after its own timeout expires.
-      *
-      * The check anchors on the FIRST status line (`startsWith`), not a substring `contains("400")`. `sendRawBytes` now drains
-      * the whole response, so a `contains` would pass on a later 400 too: exactly the smuggling failure these leaves guard, where
-      * a server that treats the malformed framing as bodyless answers 200 to the request and 400 to the reparsed leftover. Only a
-      * refusal answered as the FIRST response proves the request itself was rejected. This also closes the pre-existing hole where
-      * a `Content-Length: 400` (or any incidental "400") satisfied the substring.
+    /** Require a complete first response with status 400. A later 400 could be a rejection of leftover bytes after
+      * the malformed request was accepted, and a disconnect alone says nothing about how the server parsed it.
       */
     def assertRejected(response: String, description: String)(using kyo.test.AssertScope): Unit =
-        if response.isEmpty then
-            fail(
-                s"$description: expected a 400 Bad Request, but the connection produced nothing. " +
-                    "An empty read here is a closed, timed-out or never-established connection, none of which prove the request was refused."
-            )
+        if completeResponses(response) == 0 then
+            fail(s"$description: expected a complete 400 Bad Request, got:\n${response.take(200)}")
         else
             assert(
                 response.startsWith("HTTP/1.1 400"),

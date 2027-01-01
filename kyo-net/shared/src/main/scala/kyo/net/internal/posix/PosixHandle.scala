@@ -259,6 +259,17 @@ final private[net] class PosixHandle private (
       */
     @volatile var engineFreeSink: (() => Unit) => Unit = op => op()
 
+    @volatile private[posix] var releaseSignal: Maybe[Promise.Unsafe[Unit, Any]] = Absent
+    @volatile private[posix] var abortWrites                                     = false
+
+    private[posix] def closeSocket(sockets: SocketBindings)(using AllowUnsafe, Frame): Unit =
+        val closing = sockets.close(readFd)
+        releaseSignal.foreach { signal =>
+            if closing.done() then signal.completeUnitDiscard()
+            else closing.onComplete(_ => signal.completeUnitDiscard())
+        }
+    end closeSocket
+
     /** One-shot deferred real `close(fd)` action: the fd-number twin of [[engineFreeSink]]. The winner of [[claimFdClose]] issues
       * `shutdown(SHUT_RDWR)` immediately (safe: winning the claim proves the fd is still owned by this handle, and it makes any carrier
       * still mid-syscall on it under a live [[beginWrite]] / [[beginDispatch]] hold observe 0/EPIPE rather than a fd number the kernel has
@@ -609,6 +620,9 @@ final private[net] class PosixHandle private (
       * though no append has run for them yet.
       */
     private[posix] def unsentTailBytes(using AllowUnsafe): Int =
+        // Read this first. A zero after the pump exits acquires the last FIFO append (landQueuedWrite).
+        // Sampling the tail first could miss an append that landed between the two reads.
+        val queued = queuedWriteBytes.get()
         val cipher = pendingCipher match
             case Present(b) => b.size - pendingCipherSent
             case Absent     => 0
@@ -617,7 +631,7 @@ final private[net] class PosixHandle private (
             case Absent     => 0
         val cipherUnsent = if cipher > 0 then cipher else 0
         val rawUnsent    = if raw > 0 then raw else 0
-        cipherUnsent + rawUnsent + queuedWriteBytes.get()
+        cipherUnsent + rawUnsent + queued
     end unsentTailBytes
 
     /** Count `bytes` of a write accepted with Done before its append is submitted to the engine FIFO. The FIFO op MUST call [[landQueuedWrite]]
@@ -628,6 +642,32 @@ final private[net] class PosixHandle private (
     /** Uncount the bytes of a queued write once its FIFO op has appended them to the tail (or dropped them on a closed handle). */
     private[posix] def landQueuedWrite(bytes: Int)(using AllowUnsafe): Unit = discard(queuedWriteBytes.addAndGet(-bytes))
 
+    // Installed and discharged on the engine FIFO, after all accepted writes have landed. Unlike a backpressure
+    // waiter, a closing connection needs the entire tail sent, including a final send below the low-water mark.
+    private var drainWaiter: Maybe[() => Unit] = Absent
+
+    private[posix] def awaitWriteDrain(drained: () => Unit)(using AllowUnsafe): Unit =
+        if abortWrites || unsentTailBytes == 0 || !beginWrite() then drained()
+        else
+            // A fatal close on another carrier must see the waiter before it can free the handle.
+            try drainWaiter = Present(drained)
+            finally discard(endWrite())
+
+    private def finishDrain(): Unit =
+        drainWaiter.foreach { drained =>
+            drainWaiter = Absent
+            drained()
+        }
+
+    /** Once the driver stops, neither the last send nor a parked high-water write can make further progress. */
+    private[posix] def failPendingWrites(closed: Closed)(using AllowUnsafe): Unit =
+        backpressurePromise.foreach { p =>
+            backpressurePromise = Absent
+            p.completeDiscard(Result.fail(closed))
+        }
+        finishDrain()
+    end failPendingWrites
+
     /** Complete the parked backpressure promise ([[backpressurePromise]]) if the write tail has drained below [[PosixHandle.WriteTailLowWater]], so the
       * WritePump retries the write that the high-water bound previously deferred. A no-op when no promise is parked or the tail is still over the mark.
       * Called by the drain paths (poller `flushPending`, io_uring `onTlsSendComplete` / `onRawSendComplete`) on the engine FIFO worker AFTER they
@@ -635,11 +675,14 @@ final private[net] class PosixHandle private (
       * the pump's `onWritable` re-issues the deferred write, which now passes the high-water check (the tail is below low-water) and appends.
       */
     private[posix] def releaseBackpressureWaiter()(using AllowUnsafe): Unit =
-        if unsentTailBytes < PosixHandle.WriteTailLowWater then
+        val pending = unsentTailBytes
+        if pending == 0 then finishDrain()
+        if pending < PosixHandle.WriteTailLowWater then
             backpressurePromise.foreach { p =>
                 backpressurePromise = Absent
                 p.completeDiscard(Result.succeed(()))
             }
+        end if
     end releaseBackpressureWaiter
 
     /** Request close of the shared resources. If no op holds them (holder count 0), they are freed immediately. If a read or write is in flight,
@@ -756,10 +799,13 @@ private[net] object PosixHandle:
 
     /** stdio handle: split fds, read end 0 and write end 1 (the split-fd case). */
     def stdio(bufSize: Int, createdAt: Frame)(using AllowUnsafe): PosixHandle =
+        split(0, 1, bufSize, createdAt)
+
+    private[posix] def split(readFd: Int, writeFd: Int, bufSize: Int, createdAt: Frame)(using AllowUnsafe): PosixHandle =
         new PosixHandle(
-            0,
-            1,
-            HandleId.next(0),
+            readFd,
+            writeFd,
+            HandleId.next(readFd),
             Buffer.alloc[Byte](bufSize),
             bufSize,
             Absent,
@@ -849,6 +895,7 @@ private[net] object PosixHandle:
             )
         }
         h.backpressurePromise = Absent
+        h.finishDrain()
         // Fail (not merely clear) a STARTTLS handshake parked on the stale-recv handoff: if the handle closes mid-upgrade (a deadline reap or a
         // peer reset) the stale recv may never deliver, so completing the parked waiter Closed lets the handshake tear down instead of hanging on
         // it. Swing the one handoff slot to Idle and, if it held a parked Waiter, fail that promise with the frame captured when it parked. A
@@ -895,6 +942,7 @@ private[net] object PosixHandle:
             h.runAfterFdWithdrawal(closeFd)
         }
         h.fdCloseSink = Absent
+        if h.readFd != h.writeFd then h.releaseSignal.foreach(_.completeUnitDiscard())
     end freeResources
 
     /** Release the resources the handle owns (the TLS engine and the reused read buffer), coordinated against any in-flight read dispatch OR

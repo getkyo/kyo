@@ -431,21 +431,21 @@ class HttpSecurityTest extends kyo.BaseHttpTest:
             succeed("security check passed: parser correctly rejected or did not exhibit the vulnerability")
         }
 
-        "reject Content-Length exceeding Int.MaxValue" in {
-            // The parser uses Int for content-length. A value exceeding Int.MaxValue
-            // must not silently overflow/wrap to a small positive number.
-            val (req, closed) = parseRaw(
-                "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999999999999999\r\n\r\n"
-            )
-            if req != null && !closed then
-                if req.contentLength >= 0 then
-                    fail(
-                        s"VULNERABILITY: Parser accepted enormous Content-Length as ${req.contentLength}. " +
-                            "Integer overflow in Content-Length parsing."
-                    )
-                end if
-            end if
-            succeed("security check passed: parser correctly rejected or did not exhibit the vulnerability")
+        "Content-Length is exact through Long.MaxValue, including values that wrap to a small Int" in {
+            Chunk(2147483648L, 4294967297L, Long.MaxValue).foreach { length =>
+                val (req, closed) = parseRaw(s"POST /upload?q=x HTTP/1.1\r\nHost: h\r\nContent-Length: $length\r\n\r\n")
+                assert(!closed && req != null, s"rejected $length")
+                assert(req.contentLength == length)
+                assert(req.pathAsString == "/upload" && req.queryRawString == Present("q=x"))
+                assert(req.headers.get("Host") == Present("h"))
+            }
+        }
+
+        "reject Content-Length exceeding Long.MaxValue without wrapping" in {
+            Chunk("9223372036854775808", "18446744073709551617", "99999999999999999999").foreach { length =>
+                val (req, closed) = parseRaw(s"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: $length\r\n\r\n")
+                assert(closed && req == null, s"accepted $length")
+            }
         }
     }
 

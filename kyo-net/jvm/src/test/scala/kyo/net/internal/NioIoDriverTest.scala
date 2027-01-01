@@ -266,6 +266,38 @@ class NioIoDriverTest extends Test:
         }
     }
 
+    Seq(false, true).foreach { partial =>
+        s"aborting TLS closes the channel without writing an alert (partial record = $partial)" in {
+            val (engine, _) = handshakedEnginePair()
+            NioLoopbackPair.open().map { (writer, peer) =>
+                val driver   = NioIoDriver.init()
+                val handle   = NioHandle.initTls(writer, 4096, engine, Duration.Infinity, Duration.Infinity, Frame.internal)
+                val reader   = NioHandle.init(peer, 4096, Duration.Infinity, Duration.Infinity, Frame.internal)
+                val eof      = Promise.Unsafe.init[ReadOutcome, Abort[Closed]]()
+                val released = driver.initRelease(handle)
+                Sync.ensure(Sync.defer {
+                    writer.close()
+                    peer.close()
+                    driver.close()
+                }) {
+                    handle.tls.foreach(_.pendingCiphertext = partial)
+                    discard(peer.configureBlocking(false))
+                    driver.registerChannel(reader)
+                    driver.registerChannel(handle)
+                    discard(driver.start())
+                    driver.awaitRead(reader, eof)
+                    driver.closeConnection(handle, abort = true, released)
+                    released.safe.get.andThen(eof.safe.get).map { outcome =>
+                        assert(!writer.isOpen)
+                        assert(!writer.isRegistered)
+                        assert(!engine.isOutboundDone)
+                        assert(outcome == ReadOutcome.PeerFin)
+                    }
+                }
+            }
+        }
+    }
+
     "a TLS write whose last record only partly fit the socket is not Done until that record's tail is written" in {
         val (clientEngine, serverEngine) = handshakedEnginePair()
         NioLoopbackPair.open(

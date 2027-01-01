@@ -7,7 +7,7 @@ import kyo.net.internal.transport.ReadOutcome
 import kyo.net.internal.transport.WriteResult
 
 /** The write-side half of the flush-before-close contract: the queued outbound is flushed to the driver BEFORE the fd is closed. The teardown's
-  * ReleaseRequested -> AwaitingInFlight gate waits on the WRITE-side drain (the WritePump takes the closing outbound channel to empty and writes
+  * ReleaseRequested -> Draining -> AwaitingInFlight gate waits on the WRITE-side drain (the WritePump takes the closing outbound channel to empty and writes
   * each span, then re-enters closeFn), so every queued span is written before closeHandle runs.
   *
   * The SpyDriver records whether any `write` lands AFTER `closeHandle` (an ordering violation) and counts the writes; the closeHandle promise is
@@ -18,7 +18,7 @@ class ConnectionOutboundFlushOnCloseTest extends Test:
     import AllowUnsafe.embrace.danger
     given Frame = Frame.internal
 
-    final private class SpyDriver extends IoDriver[Unit]:
+    private class SpyDriver extends IoDriver[Unit]:
         val writeCount      = AtomicInt.Unsafe.init(0)
         val closeHandleSeen = AtomicBoolean.Unsafe.init(false)
         val writeAfterClose = AtomicBoolean.Unsafe.init(false)
@@ -66,7 +66,68 @@ class ConnectionOutboundFlushOnCloseTest extends Test:
         end for
     }
 
+    "release waits for both the driver tail and the deferred descriptor close" in {
+        val drain      = Promise.Unsafe.init[Unit, Any]()
+        val descriptor = Promise.Unsafe.init[Unit, Any]()
+        val spy        = new SpyDriver:
+            override def awaitWriteDrain(handle: Unit, drained: () => Unit)(using AllowUnsafe, Frame): Unit =
+                drain.onComplete(_ => drained())
+            override def closeConnection(handle: Unit, abort: Boolean, released: Promise.Unsafe[Unit, Any])(using
+                AllowUnsafe,
+                Frame
+            ): Unit =
+                closeHandle(handle)
+                descriptor.onComplete(_ => released.completeUnitDiscard())
+            end closeConnection
+        val conn = Connection.init[Unit]((), spy, 1)
+        conn.start()
+        discard(conn.outbound.offer(Span(1.toByte)))
+        conn.close()
+        assert(!spy.closeHandleSeen.get())
+        drain.completeUnitDiscard()
+        assert(spy.closeHandleSeen.get())
+        assert(!conn.released.done())
+        descriptor.completeUnitDiscard()
+        assert(conn.released.done())
+    }
+
     "close flush grace" - {
+
+        "progress below the driver high-water mark renews the grace window after the pump has finished" in {
+            Clock.withTimeControl { tc =>
+                Clock.get.map { clock =>
+                    val pending = AtomicInt.Unsafe.init(2)
+                    val aborted = AtomicBoolean.Unsafe.init(false)
+                    val drain   = Promise.Unsafe.init[Unit, Any]()
+                    val driver  = new SpyDriver:
+                        override def pendingWriteBytes(handle: Unit)(using AllowUnsafe): Int                            = pending.get()
+                        override def awaitWriteDrain(handle: Unit, drained: () => Unit)(using AllowUnsafe, Frame): Unit =
+                            drain.onComplete(_ => drained())
+                        override def closeConnection(handle: Unit, abort: Boolean, released: Promise.Unsafe[Unit, Any])(using
+                            AllowUnsafe,
+                            Frame
+                        ): Unit =
+                            aborted.set(abort)
+                            super.closeConnection(handle, abort, released)
+                        end closeConnection
+                    val conn = Connection.init[Unit]((), driver, 1, closeFlushGrace = 1.second, clock = clock)
+                    discard(conn.start())
+                    discard(conn.outbound.offer(Span(1.toByte, 2.toByte)))
+                    conn.close()
+                    pending.set(1)
+                    for
+                        _ <- tc.advance(1.second)
+                        _ = assert(!conn.released.done())
+                        _ <- tc.advance(1.second)
+                    yield
+                        assert(aborted.get())
+                        assert(conn.released.done())
+                        drain.completeUnitDiscard()
+                        assert(aborted.get())
+                    end for
+                }
+            }
+        }
 
         /** Writes one byte per call and parks on writability after each, so the test decides when the peer reads. `cancel` fails the parked
           * writable the way the real drivers do.
@@ -106,6 +167,45 @@ class ConnectionOutboundFlushOnCloseTest extends Test:
             def label: String                           = "StalledPeerDriver"
             def handleLabel(handle: Unit): String       = "stalled"
         end StalledPeerDriver
+
+        "a repeated close cannot overtake a parked write or the next queued span" in {
+            val driver = new StalledPeerDriver
+            val conn   = Connection.init[Unit]((), driver, 1)
+            conn.start()
+            discard(conn.outbound.offer(Span(1.toByte, 2.toByte)))
+            discard(conn.outbound.offer(Span(3.toByte)))
+            conn.close()
+            conn.close()
+            assert(driver.closeHandleCalls.get() == 0)
+            driver.peerReads()
+            assert(driver.written.get() == 3)
+            assert(driver.closeHandleCalls.get() == 1)
+        }
+
+        "abort cuts short a stalled graceful close and a cancelled waiter cannot consume the release" in {
+            val driver = new StalledPeerDriver
+            val conn   = Connection.init[Unit]((), driver, 1)
+            conn.start()
+            discard(conn.outbound.offer(Span(1.toByte, 2.toByte)))
+            discard(conn.outbound.offer(Span(3.toByte)))
+            conn.close()
+            for
+                waiter <- Fiber.init(conn.released.safe.get)
+                _      <- waiter.interrupt
+                pending = !conn.released.done()
+                _ <- Sync.defer {
+                    conn.abort()
+                    conn.close()
+                    conn.abort()
+                }
+                _ <- conn.released.safe.get
+            yield
+                assert(pending)
+                assert(driver.closeHandleCalls.get() == 1)
+                assert(driver.written.get() == 1)
+                assert(driver.parked.isEmpty)
+            end for
+        }
 
         "the tail of a span parked mid-write reaches the peer before the fd closes" in {
             val driver = new StalledPeerDriver
