@@ -107,11 +107,8 @@ object OTLPClient:
       *
       * A periodic producer offers to the trigger at fixed rate via `Clock.repeatAtInterval`. External producers (e.g., batch-size
       * threshold) can also offer to the same trigger. A single consumer fiber takes from the trigger and flushes, ensuring no overlap. The
-      * trigger channel has capacity 1, so offers are naturally coalesced when the consumer is busy.
-      */
-    /** Starts a serialized export loop driven by a trigger channel.
-      *
-      * Registers both the periodic producer and consumer fibers with the enclosing `Scope` so they are interrupted when the scope closes.
+      * trigger channel has capacity 1, so offers are naturally coalesced when the consumer is busy. Both fibers are registered with the
+      * enclosing `Scope` so they are interrupted and awaited when the scope closes.
       */
     private[otlp] def startExportLoop(
         interval: Duration,
@@ -126,8 +123,8 @@ object OTLPClient:
             producer <- Clock.repeatAtInterval(interval, interval) {
                 safeTrigger.offer(()).unit
             }
-            _        <- Scope.ensure(producer.interrupt.unit)
-            consumer <- Fiber.initUnscoped {
+            _ <- Scope.ensure(producer.interrupt.andThen(producer.getResult.unit))
+            _ <- Fiber.init {
                 Loop.forever {
                     safeTrigger.take.andThen {
                         Abort.recover[Throwable](err => Log.error(s"OTLP $label flush failed", err)) {
@@ -136,7 +133,6 @@ object OTLPClient:
                     }
                 }
             }
-            _ <- Scope.ensure(consumer.interrupt.unit)
         yield ()
         end for
     end startExportLoop

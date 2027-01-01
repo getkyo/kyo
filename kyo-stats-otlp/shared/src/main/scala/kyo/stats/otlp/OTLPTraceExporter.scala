@@ -20,7 +20,7 @@ import scala.annotation.tailrec
   * @param config
   *   OTLP exporter configuration controlling endpoints, batch sizes, and timeouts
   */
-class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) extends TraceExporter:
+class OTLPTraceExporter private (val config: OTLPConfig, autoStart: Boolean)(using AllowUnsafe) extends TraceExporter:
 
     private[otlp] val started = AtomicBoolean.Unsafe.init
 
@@ -48,7 +48,15 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
     // returns to zero. Concurrent requests just increment and return; the owner picks them up on its next decrement.
     private val flushCount = AtomicLong.Unsafe.init(0)
 
-    OTLPInitPlatform.triggerStart(this)
+    if autoStart then OTLPInitPlatform.triggerStart(this)
+
+    private[otlp] def startTraceLoop()(using Frame): Unit < (Sync & Scope) =
+        OTLPClient.startExportLoop(
+            config.bspScheduleDelay,
+            config.bspExportTimeout,
+            "traces",
+            trigger
+        )(flush(config))
 
     /** Creates a new span and returns an unsafe handle for recording events, setting status, adding attributes, and ending the span.
       *
@@ -270,5 +278,13 @@ object OTLPTraceExporter:
 
     /** Creates a new OTLP trace exporter with the given configuration. Initializes internal channels and starts background fibers. */
     def init(config: OTLPConfig)(using AllowUnsafe): OTLPTraceExporter =
-        new OTLPTraceExporter(config)
+        new OTLPTraceExporter(config, autoStart = true)
+
+    /** Creates a new OTLP trace exporter whose background trace export loop is tied to the enclosing `Scope`. */
+    private[otlp] def initScoped(config: OTLPConfig)(using Frame): OTLPTraceExporter < (Sync & Scope) =
+        Sync.Unsafe.defer {
+            val exporter = new OTLPTraceExporter(config, autoStart = false)
+            exporter.started.set(true)
+            exporter.startTraceLoop().andThen(exporter)
+        }
 end OTLPTraceExporter

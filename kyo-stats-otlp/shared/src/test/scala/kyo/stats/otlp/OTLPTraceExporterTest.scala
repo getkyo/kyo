@@ -139,12 +139,18 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
         (traceHandler, metricHandler)
     end defaultHandlers
 
-    "startSpan" - {
-
-        "generates valid hex trace and span IDs" in {
-            Clock.withTimeControl { control =>
+    def withExporter[A](
+        queueSize: Int = 100,
+        batchSize: Int = 50,
+        scheduleDelay: Duration = 60.seconds,
+        channelCapacity: Int = 10
+    )(
+        test: (OTLPTraceExporter, OTLPConfig, Channel[ExportTraceRequest]) => A < (Async & Abort[Any] & Scope)
+    )(using Frame): A < (Async & Abort[Any]) =
+        Clock.withTimeControl { _ =>
+            Scope.run {
                 for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
+                    traceCh <- Channel.init[ExportTraceRequest](channelCapacity)
                     traceHandler = mkTraceRoute.handler { req =>
                         traceCh.put(req.fields.body).andThen {
                             HttpResponse.ok.addField("body", ExportTraceResponse())
@@ -152,71 +158,55 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
                     }
                     (_, metricHandler) = defaultHandlers
                     server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, batchSize = 1)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    _ = exporter.startSpan(List("test"), "id-test", now()).end(now())
-                    received <- traceCh.take
-                yield
+                    config = exporterTestConfig(server.port, queueSize, batchSize, scheduleDelay)
+                    exporter <- OTLPTraceExporter.initScoped(config)
+                    result   <- test(exporter, config, traceCh)
+                yield result
+            }
+        }
+
+    "startSpan" - {
+
+        "generates valid hex trace and span IDs" in {
+            withExporter(batchSize = 1) { (exporter, _, traceCh) =>
+                exporter.startSpan(List("test"), "id-test", now()).end(now())
+                traceCh.take.map { received =>
                     val span = received.resourceSpans.head.scopeSpans.head.spans.head
                     assert(span.traceId.length == 32, s"traceId should be 32 hex chars, got ${span.traceId.length}")
                     assert(span.spanId.length == 16, s"spanId should be 16 hex chars, got ${span.spanId.length}")
                     assert(span.traceId.matches("[0-9a-f]+"), s"traceId should be lowercase hex: ${span.traceId}")
                     assert(span.spanId.matches("[0-9a-f]+"), s"spanId should be lowercase hex: ${span.spanId}")
                     assert(span.parentSpanId.isEmpty, "root span should have empty parentSpanId")
+                }
             }
         }
 
         "child inherits traceId from Propagatable parent" in {
-            Clock.withTimeControl { control =>
-                for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, batchSize = 2)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    parent = exporter.startSpan(List("test"), "parent-op", now())
-                    child  = exporter.startSpan(List("test"), "child-op", now(), parent = Some(parent))
-                    _      = child.end(now())
-                    _      = parent.end(now())
-                    received <- traceCh.take
-                yield
+            withExporter(batchSize = 2) { (exporter, _, traceCh) =>
+                val parent = exporter.startSpan(List("test"), "parent-op", now())
+                val child  = exporter.startSpan(List("test"), "child-op", now(), parent = Some(parent))
+                child.end(now())
+                parent.end(now())
+                traceCh.take.map { received =>
                     val spans      = received.resourceSpans.head.scopeSpans.head.spans
                     val parentSpan = spans.find(_.name == "parent-op").get
                     val childSpan  = spans.find(_.name == "child-op").get
                     assert(childSpan.traceId == parentSpan.traceId, "child should inherit parent's traceId")
                     assert(childSpan.parentSpanId == parentSpan.spanId, "child's parentSpanId should be parent's spanId")
                     assert(parentSpan.parentSpanId.isEmpty, "parent should have empty parentSpanId")
+                }
             }
         }
 
         "non-Propagatable parent generates new traceId" in {
-            Clock.withTimeControl { control =>
-                for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, batchSize = 1)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    nonPropParent = UnsafeTraceSpan.noop
-                    _             = exporter.startSpan(List("test"), "orphan-op", now(), parent = Some(nonPropParent)).end(now())
-                    received <- traceCh.take
-                yield
+            withExporter(batchSize = 1) { (exporter, _, traceCh) =>
+                val nonPropParent = UnsafeTraceSpan.noop
+                exporter.startSpan(List("test"), "orphan-op", now(), parent = Some(nonPropParent)).end(now())
+                traceCh.take.map { received =>
                     val span = received.resourceSpans.head.scopeSpans.head.spans.head
                     assert(span.traceId.length == 32, "should generate fresh traceId for non-Propagatable parent")
                     assert(span.parentSpanId.isEmpty, "should have empty parentSpanId for non-Propagatable parent")
+                }
             }
         }
     }
@@ -224,52 +214,27 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
     "end" - {
 
         "exports the span once when called twice" in {
-            Clock.withTimeControl { control =>
+            withExporter(batchSize = 50) { (exporter, config, traceCh) =>
+                val span = exporter.startSpan(List("test"), "ended-twice", now())
+                span.end(now())
+                span.end(now())
                 for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, batchSize = 50)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    _ =
-                        val span = exporter.startSpan(List("test"), "ended-twice", now())
-                        span.end(now())
-                        span.end(now())
                     _        <- exporter.flush(config)
                     received <- traceCh.take
                 yield
                     val names = received.resourceSpans.head.scopeSpans.head.spans.map(_.name)
                     assert(names == Seq("ended-twice"), s"a span ended twice should be exported once, got $names")
+                end for
             }
         }
     }
 
     "setAttributes" - {
 
-        def exportOne(build: OTLPTraceExporter => Unit)(using
-            Frame
-        ): OTLPSpan < (Async & Abort[Closed | HttpBindException | HttpRouteException] & Scope) =
-            Clock.withTimeControl { control =>
-                for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    exporter = OTLPTraceExporter.init(exporterTestConfig(server.port, batchSize = 1))
-                    _ <- control.advance(100.millis)
-                    _ = build(exporter)
-                    received <- traceCh.take
-                yield received.resourceSpans.head.scopeSpans.head.spans.head
+        def exportOne(build: OTLPTraceExporter => Unit)(using Frame): OTLPSpan < (Async & Abort[Any]) =
+            withExporter(batchSize = 1) { (exporter, _, traceCh) =>
+                build(exporter)
+                traceCh.take.map(_.resourceSpans.head.scopeSpans.head.spans.head)
             }
 
         "exports attributes set after the start with the initial ones" in {
@@ -333,24 +298,13 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
 
         "does not export attributes set after a concurrent end" in {
             val count = 2000
-            Clock.withTimeControl { control =>
+            withExporter(queueSize = count + 16, batchSize = 200, channelCapacity = count) { (exporter, config, traceCh) =>
+                val created = Chunk.tabulate(count)(i =>
+                    exporter.startSpan(List("http"), s"race-$i", now(), attributes = Attributes.add("initial", i))
+                )
+                val endTime = now()
+                val late    = Attributes.add("after_end", true)
                 for
-                    traceCh <- Channel.init[ExportTraceRequest](count)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, queueSize = count + 16, batchSize = 200)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    created = Chunk.tabulate(count)(i =>
-                        exporter.startSpan(List("http"), s"race-$i", now(), attributes = Attributes.add("initial", i))
-                    )
-                    endTime = now()
-                    late    = Attributes.add("after_end", true)
                     ready <- Latch.init(2)
                     go    <- Latch.init(1)
                     runWorker = ready.release.andThen(go.await).andThen {
@@ -390,29 +344,19 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
                         spans.forall(s => s.attributes == Seq(KeyValue("initial", AnyValue.int(s.name.stripPrefix("race-").toLong)))),
                         "Expected every span to keep only its initial attribute"
                     )
+                end for
             }
         }
 
         "preserves concurrent updates before end" in {
             val count = 200
-            Clock.withTimeControl { control =>
+            withExporter(queueSize = count + 16, batchSize = 50, channelCapacity = count) { (exporter, config, traceCh) =>
+                val created = Chunk.tabulate(count)(i =>
+                    exporter.startSpan(List("http"), s"concurrent-$i", now())
+                )
+                val attrA = Attributes.add("a", 1)
+                val attrB = Attributes.add("b", 2)
                 for
-                    traceCh <- Channel.init[ExportTraceRequest](count)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, queueSize = count + 16, batchSize = 50)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    created = Chunk.tabulate(count)(i =>
-                        exporter.startSpan(List("http"), s"concurrent-$i", now())
-                    )
-                    attrA = Attributes.add("a", 1)
-                    attrB = Attributes.add("b", 2)
                     ready <- Latch.init(2)
                     go    <- Latch.init(1)
                     writeAll = (attr: Attributes) =>
@@ -449,22 +393,13 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
                         spans.forall(_.attributes == expected),
                         s"Expected every span to export both concurrent attributes"
                     )
+                end for
             }
         }
 
         "reaches the exported span through TraceSpan.current" in {
-            Clock.withTimeControl { control =>
+            withExporter(batchSize = 1) { (exporter, _, traceCh) =>
                 for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    exporter = OTLPTraceExporter.init(exporterTestConfig(server.port, batchSize = 1))
-                    _          <- control.advance(100.millis)
                     hadCurrent <- TraceSpan.trace(exporter, List("http"), "GET /users") {
                         TraceSpan.current.map {
                             case Present(span) => span.setAttributes(Attributes.add("http.response.status_code", 200)).andThen(true)
@@ -487,22 +422,11 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
         // every queued span is exported exactly once in requests no larger than the batch size. Asserting an exact 3+3
         // split is racy because the loop can drain a partial batch mid-enqueue.
         "recursive flush drains every queued span exactly once" in {
-            Clock.withTimeControl { control =>
+            withExporter(queueSize = 100, batchSize = 3) { (exporter, config, traceCh) =>
+                (1 to 6).foreach { i =>
+                    exporter.startSpan(List("test"), s"batch-span-$i", now()).end(now())
+                }
                 for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, queueSize = 100, batchSize = 3)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    _ = (1 to 6).foreach { i =>
-                        exporter.startSpan(List("test"), s"batch-span-$i", now()).end(now())
-                    }
                     _        <- exporter.flush(config)
                     requests <- Loop[Chunk[ExportTraceRequest], Chunk[ExportTraceRequest], Async & Abort[Closed]](Chunk.empty) { acc =>
                         val seen = acc.foldLeft(0)(_ + _.resourceSpans.head.scopeSpans.head.spans.size)
@@ -520,6 +444,7 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
                         names == (1 to 6).map(i => s"batch-span-$i").toList.sorted,
                         s"all 6 spans should be exported exactly once, got $names"
                     )
+                end for
             }
         }
     }
@@ -527,29 +452,19 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
     "queue overflow" - {
 
         "drops spans when queue is full" in {
-            Clock.withTimeControl { control =>
+            withExporter(queueSize = 2, batchSize = 100) { (exporter, config, traceCh) =>
+                (1 to 10).foreach { i =>
+                    val span = exporter.startSpan(List("test"), s"span-$i", now())
+                    span.end(now())
+                }
                 for
-                    traceCh <- Channel.init[ExportTraceRequest](10)
-                    traceHandler = mkTraceRoute.handler { req =>
-                        traceCh.put(req.fields.body).andThen {
-                            HttpResponse.ok.addField("body", ExportTraceResponse())
-                        }
-                    }
-                    (_, metricHandler) = defaultHandlers
-                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, queueSize = 2, batchSize = 100)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    _ = (1 to 10).foreach { i =>
-                        val span = exporter.startSpan(List("test"), s"span-$i", now())
-                        span.end(now())
-                    }
                     _        <- exporter.flush(config)
                     received <- traceCh.take
                 yield
                     val spans = received.resourceSpans.head.scopeSpans.head.spans
                     assert(spans.size <= 2, s"Expected at most 2 spans (queue capacity), got ${spans.size}")
                     assert(spans.nonEmpty, "Expected at least 1 span")
+                end for
             }
         }
     }
@@ -557,6 +472,22 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
     "flush signal" - {
 
         "triggers eager flush on batch size threshold" in {
+            withExporter(queueSize = 100, batchSize = 3) { (exporter, _, traceCh) =>
+                (1 to 3).foreach { i =>
+                    val span = exporter.startSpan(List("test"), s"signal-span-$i", now())
+                    span.end(now())
+                }
+                traceCh.take.map { received =>
+                    val spans = received.resourceSpans.head.scopeSpans.head.spans
+                    assert(spans.size == 3, s"Expected 3 spans from signal flush, got ${spans.size}")
+                }
+            }
+        }
+    }
+
+    "lifecycle" - {
+
+        "stops the background export loop when its scope closes" in {
             Clock.withTimeControl { control =>
                 for
                     traceCh <- Channel.init[ExportTraceRequest](10)
@@ -567,17 +498,19 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
                     }
                     (_, metricHandler) = defaultHandlers
                     server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
-                    config   = exporterTestConfig(server.port, queueSize = 100, batchSize = 3)
-                    exporter = OTLPTraceExporter.init(config)
-                    _ <- control.advance(100.millis)
-                    _ = (1 to 3).foreach { i =>
-                        val span = exporter.startSpan(List("test"), s"signal-span-$i", now())
-                        span.end(now())
+                    config = exporterTestConfig(server.port, batchSize = 1, scheduleDelay = 1.second)
+                    exporter <- Scope.run {
+                        for
+                            exp <- OTLPTraceExporter.initScoped(config)
+                            _ = exp.startSpan(List("test"), "before-close", now()).end(now())
+                            received <- traceCh.take
+                            _ = assert(received.resourceSpans.head.scopeSpans.head.spans.map(_.name) == Seq("before-close"))
+                        yield exp
                     }
-                    received <- traceCh.take
-                yield
-                    val spans = received.resourceSpans.head.scopeSpans.head.spans
-                    assert(spans.size == 3, s"Expected 3 spans from signal flush, got ${spans.size}")
+                    _ = exporter.startSpan(List("test"), "after-close", now()).end(now())
+                    _          <- control.advance(5.seconds)
+                    afterClose <- traceCh.poll
+                yield assert(afterClose.isEmpty, s"Expected no export after scope closed, got $afterClose")
             }
         }
     }
