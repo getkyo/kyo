@@ -20,8 +20,9 @@ lazy val root = (project in file("."))
 // under test.
 lazy val dumpCcCommand = taskKey[Unit]("Write ffiDumpCcCommand output to target/cc-cmd.txt")
 dumpCcCommand := {
-    val cmds = ffiDumpCcCommand.value
-    IO.createDirectory(target.value)
-    IO.write(target.value / "cc-cmd.txt", cmds.map(_.mkString(" ")).mkString("\n"))
+    val cmds   = ffiDumpCcCommand.value
+    val outDir = (ThisBuild / baseDirectory).value / "target"
+    IO.createDirectory(outDir)
+    IO.write(outDir / "cc-cmd.txt", cmds.map(_.mkString(" ")).mkString("\n"))
     streams.value.log.info("[test] cc command: " + cmds.map(_.mkString(" ")).mkString(" | "))
 }

@@ -101,9 +101,11 @@ The sbt JVM is configured by the checked-in `.jvmopts`, so no environment setup 
 - `-XX:ReservedCodeCacheSize=256M`: 256MB reserved for compiled code.
 - `-Dfile.encoding=UTF-8`: UTF-8 file encoding.
 
-#### The sbt Heap
+#### The sbt Heap and Client-Server Mode
 
-The driver heap is chosen in one place, `scripts/sbt-heap-lib.sh`, by the role the sbt process plays: `compile`, `docs`, `test-jvm`, `run`, `link`, `publish` or `tool`. Each role's value is what that driver measured as needing on a 16GB CI runner, clamped to the memory of the machine it runs on. CI and `scripts/build.sh` start every sbt through it, and the `checks` workflow fails on a heap set anywhere else (`scripts/sbt-heap-check.sh`).
+The build uses **sbt 2.x** (pinned in `project/build.properties`). Interactive `sbt` invocations default to sbt 2's thin native client (`sbtn`), reusing a warm background server JVM and sbt 2's content-addressed local disk cache (`~/.cache/sbt/v2` on Linux, `~/Library/Caches/sbt/v2` on macOS) across commands and `clean` cycles.
+
+The driver heap is chosen in one place, `scripts/sbt-heap-lib.sh`, by the role the sbt process plays: `compile`, `docs`, `test-jvm`, `run`, `link`, `publish` or `tool`. Each role's value is what that driver measured as needing on a 16GB CI runner, clamped to the memory of the machine it runs on. CI and `scripts/build.sh` start every sbt through `scripts/sbt.sh` (which passes `--server` so each role runs with its own heap in a foreground JVM rather than attaching to a shared daemon), and the `checks` workflow fails on a heap set anywhere else (`scripts/sbt-heap-check.sh`).
 
 A bare `sbt` carries no heap flag, so the JVM picks a quarter of physical memory. For the heap CI uses, start sbt through `scripts/sbt.sh` with a role; for any other heap, add `-J-Xmx`, which the launcher places after the role's:
 

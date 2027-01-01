@@ -1,6 +1,6 @@
 package kyo.ffi.sbt
 
-import sbt._
+import sbt.*
 
 /** Multi-library configuration (DESIGN §3.4 / §10.1).
   *

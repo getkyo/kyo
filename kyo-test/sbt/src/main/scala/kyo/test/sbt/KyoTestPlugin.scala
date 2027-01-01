@@ -1,7 +1,7 @@
 package kyo.test.sbt
 
-import sbt._
-import sbt.Keys._
+import sbt.*
+import sbt.Keys.*
 
 /** sbt AutoPlugin that wires the kyo-test framework into a project's `testFrameworks`.
   *

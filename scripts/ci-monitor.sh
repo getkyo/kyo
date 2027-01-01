@@ -72,8 +72,8 @@ log() { echo "=== [ci-mon] $(date -u +%H:%M:%S) $* ==="; }
 disk_attribution() {
     log "disk attribution (free=${1:-?}MB):"
     {
-        du -scm ./*/target ./*/*/target 2>/dev/null | sort -rn | head -12
-        du -sm "$HOME/.cache/coursier" "$HOME/.sbt" "$HOME/.cache/kyo-browser" /tmp 2>/dev/null
+        du -scm ./target/out/*/*/* ./*/target ./*/*/target 2>/dev/null | sort -rn | head -12
+        du -sm "$HOME/.cache/coursier" "$HOME/.cache/sbt" "$HOME/.sbt" "$HOME/.cache/kyo-browser" /tmp 2>/dev/null
     } | while IFS= read -r line; do echo "[ci-mon-disk] $line"; done
     echo "[ci-mon-disk] $(df -Pm . 2>/dev/null | awk 'NR==2{print "fs="$1" totalMB="$2" usedMB="$3" freeMB="$4}')"
 }

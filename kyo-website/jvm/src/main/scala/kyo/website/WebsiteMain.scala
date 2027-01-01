@@ -239,10 +239,16 @@ object WebsiteMain extends KyoApp:
         flagValue(theArgs, "--bundle-dir") match
             case Present(dir) => dir
             case Absent       =>
-                val targetDir = Path(repoRoot, "kyo-website-bundle", "js", "target")
-                Abort.run[FileSystemException](discoverBundleDir(targetDir)).map {
+                val sbt2TargetDir   = Path(repoRoot, "target", "out", "sjs1")
+                val legacyTargetDir = Path(repoRoot, "kyo-website-bundle", "js", "target")
+                Abort.run[FileSystemException](
+                    discoverSbt2BundleDir(sbt2TargetDir).flatMap {
+                        case found @ Present(_) => found
+                        case Absent             => discoverBundleDir(legacyTargetDir)
+                    }
+                ).map {
                     case Result.Success(Present(dir)) => dir
-                    case Result.Success(Absent)       => Abort.fail(WebsiteBundleNotFoundException(targetDir))
+                    case Result.Success(Absent)       => Abort.fail(WebsiteBundleNotFoundException(sbt2TargetDir))
                     case Result.Failure(e)            => Abort.fail(WebsiteEmitException("bundle-dir discovery", e))
                     case p: Result.Panic              => Abort.error(p)
                 }
@@ -262,6 +268,21 @@ object WebsiteMain extends KyoApp:
                 )
             )
         }
+
+    private def discoverSbt2BundleDir(sjsOutDir: Path)(using Frame): Maybe[String] < (Sync & Abort[FileSystemException]) =
+        Path.runReadOnly {
+            sjsOutDir.isDirectory.map {
+                case false => Absent
+                case true  =>
+                    for
+                        scalaDirs <- childDirsMatching(sjsOutDir, _.startsWith("scala-"))
+                        projDirs  <- Kyo.foreach(scalaDirs)(childDirsMatching(_, _ == "kyo-website-bundle")).map(_.flattenChunk)
+                        optDirs   <- Kyo.foreach(projDirs)(childDirsMatching(_, _.endsWith("-opt"))).map(_.flattenChunk)
+                        flagged   <- Kyo.foreach(optDirs)(d => (d / "main.js").isRegularFile.map(_ -> d))
+                    yield flagged.collect { case (true, d) => d.toString }.headMaybe
+            }
+        }
+    end discoverSbt2BundleDir
 
     private def discoverBundleDir(targetDir: Path)(using Frame): Maybe[String] < (Sync & Abort[FileSystemException]) =
         Path.runReadOnly {

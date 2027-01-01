@@ -471,8 +471,7 @@ object TestKyo {
       * the project, so it reaches the project's dependents even when the files are some other
       * project's test sources.
       */
-    val mainInputs: SettingKey[Seq[File]] = SettingKey[Seq[File]](
-        "testKyoMainInputs",
+    val mainInputs: SettingKey[Seq[File]] = settingKey[Seq[File]](
         "Files or directories outside the source and resource directories whose files feed the project's main artifact"
     )
 
@@ -480,8 +479,7 @@ object TestKyo {
       * such as repository files a suite opens by path. A change under one is a test change of the
       * project.
       */
-    val testInputs: SettingKey[Seq[File]] = SettingKey[Seq[File]](
-        "testKyoTestInputs",
+    val testInputs: SettingKey[Seq[File]] = settingKey[Seq[File]](
         "Files or directories outside the source and resource directories that the project's tests read"
     )
 
@@ -649,8 +647,8 @@ object TestKyo {
       *
       * Two sources. `buildDependencies` holds the `dependsOn` graph. The settings graph holds everything a
       * setting or task takes from another project, which `dependsOn` never shows: `.withKyoTest` appends
-      * kyo-test-runner's test classpath to `Test / unmanagedClasspath`; `kyo-settings` appends kyo-doctest
-      * to `Test / unmanagedJars` and `doctestExtraClasspath`; FFI modules run kyo-ffi-codegen through
+      * kyo-test-runner's test classpath to `Test / unmanagedClasspath`; `kyo-settings` supplies kyo-doctest
+      * through `doctestExtraClasspath`; FFI modules run kyo-ffi-codegen through
       * `ffiCodegenClasspath` to generate their bindings; scripted suites publish other modules locally
       * (`scriptedDependencies`); kyo-website's tests serve kyo-website-bundle's linked JS. Each such
       * dependency is an edge, so no list of keys can fall behind the build.
@@ -658,7 +656,7 @@ object TestKyo {
       * The part an edge reaches follows the key that takes it: a doctest key reaches doctests, a test
       * configuration or a test or scripted task reaches tests, anything else (generators, compile
       * classpaths) reaches main. One edge kind is dropped: a JVM-only project's classes on a JS, Native or
-      * Wasm classpath, as `kyo-settings` puts kyo-doctest on every platform. Those linkers cannot load JVM
+      * Wasm classpath (such as `doctestExtraClasspath` on cross-project rows). Those linkers cannot load JVM
       * classes, so no green build of a non-JVM module uses them, and a change to them reaches nothing
       * there. A task that runs a JVM project (codegen, publishing) is kept on every platform.
       */
@@ -922,7 +920,6 @@ object TestKyo {
                     fp match {
                         case RangePosition(_, LineRange(start, end)) => (start to end).toSet
                         case LinePosition(_, line)                   => Set(line)
-                        case _                                       => Set(fp.startLine)
                     }
                 case _ => Set.empty
             }

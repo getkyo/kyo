@@ -8,7 +8,7 @@ import org.scalajs.linker.interface.ModuleKind
 ThisBuild / scalaVersion := sys.props("kyo.scalaVersion")
 ThisBuild / version      := "0.1.0-SNAPSHOT"
 
-lazy val buildCpeLib = taskKey[File]("Compile cpe_lib.c into libcpe_lib.{dylib,so,dll} and return its directory.")
+@transient lazy val buildCpeLib = taskKey[File]("Compile cpe_lib.c into libcpe_lib.{dylib,so,dll} and return its directory.")
 
 // Cross-project end-to-end. The same Scala source compiles for JVM, Native,
 // and JS. Per-platform `Main` runs are gated by what the runtime currently
@@ -18,10 +18,10 @@ lazy val e2e = crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .in(file("e2e"))
     .enablePlugins(KyoFfiPlugin)
     .settings(
-        ffiLibraryId := "cpe_lib",
-        libraryDependencies += "io.getkyo" %%% "kyo-ffi" % sys.props("kyo.version")
+        ffiLibraryId := "cpe_lib"
     )
     .jvmSettings(
+        libraryDependencies += "io.getkyo" %% "kyo-ffi" % sys.props("kyo.version"),
         // JVM uses the host C toolchain for the shared lib.
         ffiCSources := Seq((ThisBuild / baseDirectory).value / "src" / "main" / "c" / "cpe_lib.c"),
         Compile / javaOptions ++= Seq("--enable-native-access=ALL-UNNAMED"),
@@ -30,6 +30,12 @@ lazy val e2e = crossProject(JSPlatform, JVMPlatform, NativePlatform)
         run / fork := true
     )
     .nativeSettings(
+        libraryDependencies += (
+            if (sbtVersion.value.startsWith("2."))
+                "io.getkyo" %% "kyo-ffi" % sys.props("kyo.version")
+            else
+                ("io.getkyo" % "kyo-ffi" % sys.props("kyo.version")).cross(CrossVersion.binaryWith("native0.5_", ""))
+        ),
         // The NativeEmitter emits `@link("cpe_lib")`, so the linker needs an
         // actual `libcpe_lib.{so,dylib,dll}`. Pre-compile cpe_lib.c into a
         // shared lib via `buildCpeLib` and surface its directory through
@@ -67,6 +73,12 @@ lazy val e2e = crossProject(JSPlatform, JVMPlatform, NativePlatform)
         }
     )
     .jsSettings(
+        libraryDependencies += (
+            if (sbtVersion.value.startsWith("2."))
+                "io.getkyo" %% "kyo-ffi" % sys.props("kyo.version")
+            else
+                ("io.getkyo" % "kyo-ffi" % sys.props("kyo.version")).cross(CrossVersion.binaryWith("sjs1_", ""))
+        ),
         // JS uses the host C toolchain for the shared lib (loaded via koffi).
         ffiCSources := Seq((ThisBuild / baseDirectory).value / "src" / "main" / "c" / "cpe_lib.c"),
         scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)),

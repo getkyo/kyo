@@ -2,7 +2,7 @@
 # compile `a` before `b`, even though the build.sbt declares b first.
 > assertCcOrder
 > ffiCompile
-$ exists target/ffi
+$ exec sh -c 'find target -type d -name ffi | grep -q .'
 > ffiPackage
-$ exec sh -c 'find target/scala-*/resource_managed/main/META-INF/native -name "liba.*" -o -name "a.dll" | grep -q .'
-$ exec sh -c 'find target/scala-*/resource_managed/main/META-INF/native -name "libb.*" -o -name "b.dll" | grep -q .'
+$ exec sh -c 'find target -path "*/resource_managed/main/META-INF/native/*" \( -name "liba.*" -o -name "a.dll" \) | grep -q .'
+$ exec sh -c 'find target -path "*/resource_managed/main/META-INF/native/*" \( -name "libb.*" -o -name "b.dll" \) | grep -q .'

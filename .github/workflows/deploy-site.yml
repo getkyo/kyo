@@ -65,10 +65,8 @@ jobs:
           aeron: 'false'
           sqlite: 'false'
           doltlite: 'false'
-      - name: Link the browser bundle (fullLinkJS)
-        run: scripts/sbt.sh compile 'kyo-website-bundleJS/Compile/fullLinkJS'
-      - name: Render and assemble the site from the current repo
-        run: scripts/sbt.sh compile "kyo-websiteJVM/run --out $GITHUB_WORKSPACE/site --repo-root $GITHUB_WORKSPACE"
+      - name: Link browser bundle and render site from the current repo
+        run: scripts/sbt.sh compile "kyo-website-bundleJS/Compile/fullLinkJS; kyo-websiteJVM/run --out $GITHUB_WORKSPACE/site --repo-root $GITHUB_WORKSPACE"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
@@ -92,7 +90,7 @@ jobs:
 # The render command is DOUBLE-quoted so the shell expands $GITHUB_WORKSPACE, and --out/--repo-root are
 # absolute: sbt forks the run with its working directory at kyo-website/jvm, so relative paths would
 # resolve there, not at the workspace, leaving the artifact empty. The render omits --bundle-dir: when
-# absent, WebsiteMain discovers the fullLinkJS output under kyo-website-bundle/js/target/scala-<version>/
+# absent, WebsiteMain discovers the fullLinkJS output under target/out/sjs1/scala-<version>/kyo-website-bundle/
 # (the -opt sibling holding main.js), and --repo-root resolves kyo.png, kyo-website/assets/kyo.ico, and
 # the discovered bundle dir from the workspace root.
 # Nothing here writes the generated output back to the repo with git; the site ships only as the Pages artifact.

@@ -37,6 +37,7 @@ lazy val crossed = (project in file("crossed"))
 // re-deriving the host os/arch itself (the divergence this change exists to remove).
 lazy val writeTags = taskKey[Unit]("Write the host and cross os-arch tags to target/tags.txt")
 writeTags := {
-    IO.createDirectory(target.value)
-    IO.write(target.value / "tags.txt", s"$hostTag\n$crossTag\n")
+    val outDir = (ThisBuild / baseDirectory).value / "target"
+    IO.createDirectory(outDir)
+    IO.write(outDir / "tags.txt", s"$hostTag\n$crossTag\n")
 }

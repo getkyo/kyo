@@ -13,6 +13,8 @@ lazy val libBuilder = (project in file("lib-builder"))
         libraryDependencies += "io.getkyo" %% "kyo-ffi" % sys.props("kyo.version")
     )
 
+@transient lazy val runWithOverride = taskKey[Unit]("Run spo.Main with -Dkyo.ffi.spo_lib.path set to libBuilder's artifact.")
+
 lazy val root = (project in file("."))
     .enablePlugins(KyoFfiPlugin)
     .settings(
@@ -24,22 +26,16 @@ lazy val root = (project in file("."))
         libraryDependencies += "io.getkyo" %% "kyo-ffi" % sys.props("kyo.version"),
         // Custom run task that forks with -Dkyo.ffi.spo_lib.path set to the
         // dynamic path built by libBuilder.
-        TaskKey[Unit]("runWithOverride") := {
+        Compile / run / fork := true,
+        Compile / run / javaOptions ++= {
             val path = libAbsolutePath.value
-            val cp   = (Compile / fullClasspath).value
-            val log  = streams.value.log
-            log.info(s"[sys-prop-override] kyo.ffi.spo_lib.path=$path")
-            val forkOpts = ForkOptions().withRunJVMOptions(Vector(
+            streams.value.log.info(s"[sys-prop-override] kyo.ffi.spo_lib.path=$path")
+            Seq(
                 "--enable-native-access=ALL-UNNAMED",
                 s"-Dkyo.ffi.spo_lib.path=$path"
-            ))
-            val exit = Fork.java(forkOpts, Seq(
-                "-cp",
-                cp.files.map(_.getAbsolutePath).mkString(java.io.File.pathSeparator),
-                "spo.Main"
-            ))
-            if (exit != 0) sys.error(s"spo.Main exited with code $exit")
-        }
+            )
+        },
+        runWithOverride := (Compile / run).toTask("").value
     )
 
 // Absolute path to the compiled shared library built by libBuilder.

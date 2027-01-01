@@ -82,13 +82,14 @@ jobs:
       - name: run
         run: |
           IFS=', ' read -r -a array <<< "$PE"
+          SBT_CMDS="kyo-benchJVM/Jmh/clean"
           for EVENT in "${array[@]}"
           do
             ESCAPED_EVENT=$(printf '%q' "$EVENT")
-            scripts/sbt.sh compile "kyo-benchJVM/jmh:clean;kyo-benchJVM/jmh:run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof \"async:event=$ESCAPED_EVENT;output=flamegraph\" $SE"
+            SBT_CMDS="$SBT_CMDS; kyo-benchJVM/Jmh/run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof \"async:event=$ESCAPED_EVENT;output=flamegraph\" $SE"
           done
-          
-          scripts/sbt.sh compile "kyo-benchJVM/jmh:clean;kyo-benchJVM/jmh:run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof gc -rf json $SE"
+          SBT_CMDS="$SBT_CMDS; kyo-benchJVM/Jmh/run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof gc -rf json $SE"
+          scripts/sbt.sh compile "$SBT_CMDS"
 
       - name: prepare results
         run: |

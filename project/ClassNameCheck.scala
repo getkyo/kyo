@@ -98,13 +98,13 @@ object ClassNameCheck {
       * separated. Main writes it on every commit, so a pull request reads the producers it did not change from the index of its base
       * instead of compiling them, and the rule that two projects never ship one main class still sees every project.
       */
-    private[this] def writeIndex(file: File, producers: Seq[Producer]): Unit =
+    private def writeIndex(file: File, producers: Seq[Producer]): Unit =
         IO.writeLines(
             file,
             producers.flatMap(p => p.classes.map(path => Seq(p.namespace, p.project, p.config, path).mkString("\t"))).sorted
         )
 
-    private[this] def readIndex(file: File): Seq[(String, String, String, Seq[String])] =
+    private def readIndex(file: File): Seq[(String, String, String, Seq[String])] =
         IO.readLines(file).filter(_.nonEmpty).map(_.split("\t", 4)).collect { case Array(ns, project, config, path) =>
             (ns, project, config, path)
         }.groupBy(e => (e._1, e._2, e._3)).toSeq.map { case ((ns, project, config), entries) => (ns, project, config, entries.map(_._4)) }
@@ -117,8 +117,10 @@ object ClassNameCheck {
 
     private val producerInfo: Def.Initialize[Task[(String, String, Option[String], File)]] =
         Def.task {
-            val _ = (Keys.compile).value
-            (thisProjectRef.value.project, configuration.value.name, classNameGroup.value, classDirectory.value)
+            Def.uncached {
+                val _ = (Keys.compile).value
+                (thisProjectRef.value.project, configuration.value.name, classNameGroup.value, classDirectory.value)
+            }
         }
 
     /** What each project's test classpath can reach, as (project, configuration) pairs.
@@ -141,7 +143,7 @@ object ClassNameCheck {
         val args      = argParser.parsed
         val extracted = Project.extract(state.value)
 
-        if (args == Seq(selfTestArg)) Def.task(selfTest(state.value.log))
+        if (args == Seq(selfTestArg)) Def.task(Def.uncached(selfTest(state.value.log)))
         else {
             val request    = parseRequest(args)
             val requested  = platforms.find(_.equalsIgnoreCase(request.platform)).getOrElse(request.platform)
@@ -158,7 +160,7 @@ object ClassNameCheck {
             def hasSources(ref: ProjectRef): Boolean =
                 Seq(Compile, Test).exists { config =>
                     extracted.getOpt(ref / config / unmanagedSourceDirectories).toSeq.flatten.exists { dir =>
-                        dir.isDirectory && (dir ** (GlobFilter("*.scala") | GlobFilter("*.java"))).get.nonEmpty
+                        dir.isDirectory && (dir ** (GlobFilter("*.scala") | GlobFilter("*.java"))).get().nonEmpty
                     }
                 }
 
@@ -186,42 +188,45 @@ object ClassNameCheck {
             val reachable   = reachableOf(extracted, selected)
 
             Def.task {
-                val log = state.value.log
-                if (request.modules.isDefined && incremental.isEmpty)
-                    log.warn("checkClassNames " + requested + ": no index at " + request.index.get + ", checking every project")
-                log.info(
-                    "checkClassNames " + requested + ": " + selected.size + " projects" +
-                        incremental.fold("")(_ => ", " + compiled.size + " compiled, the rest from " + request.index.get)
-                )
-                if (mixed.nonEmpty)
+                Def.uncached {
+                    val log = state.value.log
+                    if (request.modules.isDefined && incremental.isEmpty)
+                        log.warn("checkClassNames " + requested + ": no index at " + request.index.get + ", checking every project")
                     log.info(
-                        "checkClassNames " + requested + ": skipping " + mixed.map(_.project).sorted.mkString(", ") +
-                            ", pinned to a Scala version their dependencies are not built at"
+                        "checkClassNames " + requested + ": " + selected.size + " projects" +
+                            incremental.fold("")(_ => ", " + compiled.size + " compiled, the rest from " + request.index.get)
                     )
+                    if (mixed.nonEmpty)
+                        log.info(
+                            "checkClassNames " + requested + ": skipping " + mixed.map(_.project).sorted.mkString(", ") +
+                                ", pinned to a Scala version their dependencies are not built at"
+                        )
 
-                val fresh = producerInfo.all(inProducers).value.map { case (project, config, group, classes) =>
-                    Producer.fromDirectory(project, config, namespaceOfProject(project), group, classes)
-                }
-                val freshProjects = compiled.map(_.project).toSet
-                // A group comes from the build being checked: a change to one would be a build.sbt change, which selects the project.
-                val indexed = incremental.toSeq.flatMap { _ =>
-                    readIndex(request.index.get).collect {
-                        case (ns, project, config, classes)
-                            if namespaces.contains(ns) && selectedSet.contains(project) && !freshProjects.contains(project) =>
-                            val group = selected.find(_.project == project).flatMap(ref => extracted.getOpt(ref / classNameGroup).flatten)
-                            Producer(project, config, ns, group, classes)
+                    val fresh = producerInfo.all(inProducers).value.map { case (project, config, group, classes) =>
+                        Producer.fromDirectory(project, config, namespaceOfProject(project), group, classes)
                     }
-                }
-                val produced = fresh ++ indexed
+                    val freshProjects = compiled.map(_.project).toSet
+                    // A group comes from the build being checked: a change to one would be a build.sbt change, which selects the project.
+                    val indexed = incremental.toSeq.flatMap { _ =>
+                        readIndex(request.index.get).collect {
+                            case (ns, project, config, classes)
+                                if namespaces.contains(ns) && selectedSet.contains(project) && !freshProjects.contains(project) =>
+                                val group =
+                                    selected.find(_.project == project).flatMap(ref => extracted.getOpt(ref / classNameGroup).flatten)
+                                Producer(project, config, ns, group, classes)
+                        }
+                    }
+                    val produced = fresh ++ indexed
 
-                request.writeIndex.foreach { file =>
-                    writeIndex(file, produced)
-                    log.info("checkClassNames " + requested + ": index of " + produced.size + " producers written to " + file)
-                }
+                    request.writeIndex.foreach { file =>
+                        writeIndex(file, produced)
+                        log.info("checkClassNames " + requested + ": index of " + produced.size + " producers written to " + file)
+                    }
 
-                val lines = report(collisions(produced), reachable)
-                if (lines.nonEmpty) sys.error(lines.mkString(System.lineSeparator))
-                else log.info("checkClassNames " + requested + ": no duplicate class names")
+                    val lines = report(collisions(produced), reachable)
+                    if (lines.nonEmpty) sys.error(lines.mkString(System.lineSeparator))
+                    else log.info("checkClassNames " + requested + ": no duplicate class names")
+                }
             }
         }
     }
@@ -297,7 +302,7 @@ object ClassNameCheck {
     private def classFilesOf(dir: File): Seq[String] =
         if (!dir.isDirectory) Nil
         else
-            (dir ** "*.class").get
+            (dir ** "*.class").get()
                 .flatMap(file => IO.relativize(dir, file))
                 .filter(_ != "module-info.class")
                 .map(_.replace(File.separatorChar, '/'))
@@ -432,5 +437,6 @@ object ClassNameCheck {
             if (failures > 0) sys.error("checkClassNames --self-test: " + failures + " of " + results.size + " checks failed")
             else log.info("checkClassNames --self-test: " + results.size + " checks passed")
         } finally IO.delete(base)
+        end try
     }
 }

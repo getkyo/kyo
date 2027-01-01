@@ -1,9 +1,10 @@
 package kyo.ffi.sbt
 
+import SbtCompat.*
 import java.io.File
 import java.nio.file.Files
-import sbt._
-import sbt.Keys._
+import sbt.*
+import sbt.Keys.*
 
 /** Entry-point AutoPlugin for kyo-ffi.
   *
@@ -99,7 +100,7 @@ object KyoFfiPlugin extends AutoPlugin {
                 "shim compiled with no vendored library staged). Recorded as 'stub' in the library-state " +
                 "manifest so a packaging completeness check can tell a placeholder artifact from a real one."
         )
-        val ffiCodegenClasspath = taskKey[Seq[File]](
+        @transient val ffiCodegenClasspath = taskKey[Seq[File]](
             "Codegen classpath: kyo-ffi-codegen plus its Scala 3 toolchain. Defaults to resolving kyo-ffi-codegen from the project's resolvers; the in-repo integration test overrides it with the codegen project's classpath."
         )
 
@@ -111,18 +112,18 @@ object KyoFfiPlugin extends AutoPlugin {
         val FfiLibrary = kyo.ffi.sbt.FfiLibrary
 
         // Tasks
-        val ffiGenerate       = taskKey[Seq[File]]("Generate platform-specific impl sources from bindings.")
-        val ffiCompile        = taskKey[Seq[File]]("Compile C sources into a platform-native shared library.")
-        val ffiPackage        = taskKey[Seq[File]]("Copy the compiled library into META-INF/native/ in resources.")
-        val ffiClean          = taskKey[Unit]("Clean generated sources + compiled libs.")
-        val ffiCiWorkflow     = taskKey[File]("Emit a starter .github/workflows/ffi-native.yml template.")
-        val ffiPackagingCheck = taskKey[Unit](
+        @transient val ffiGenerate       = taskKey[Seq[File]]("Generate platform-specific impl sources from bindings.")
+        @transient val ffiCompile        = taskKey[Seq[File]]("Compile C sources into a platform-native shared library.")
+        @transient val ffiPackage        = taskKey[Seq[File]]("Copy the compiled library into META-INF/native/ in resources.")
+        @transient val ffiClean          = taskKey[Unit]("Clean generated sources + compiled libs.")
+        @transient val ffiCiWorkflow     = taskKey[File]("Emit a starter .github/workflows/ffi-native.yml template.")
+        @transient val ffiPackagingCheck = taskKey[Unit](
             "Validate the staged native resource tree: every artifact's binary format and extension match " +
                 "the platform directory it sits in, and every ffiRequiredPlatforms entry has a native for " +
                 "every bundled library."
         )
-        val ffiNpmBundleTemplate    = taskKey[File]("Emit package.json pinning koffi to the supported range (Scala.js consumers).")
-        val ffiNativeLinkingOptions = taskKey[Seq[String]](
+        @transient val ffiNpmBundleTemplate = taskKey[File]("Emit package.json pinning koffi to the supported range (Scala.js consumers).")
+        val ffiNativeLinkingOptions         = taskKey[Seq[String]](
             "Scala Native linkingOptions for ffiLibraries: the static-folded SYSTEM link libs " +
                 "(e.g. -Wl,-Bstatic -luring -Wl,-Bdynamic on Linux). The bindings' own C is compiled " +
                 "into the binary by Scala Native, not linked as an archive. Wire into " +
@@ -184,32 +185,34 @@ object KyoFfiPlugin extends AutoPlugin {
           */
         def ffiKoffiJsBootstrap(packageName: String): Seq[sbt.Def.Setting[?]] =
             Seq(
-                Test / compile := (Test / compile).dependsOn(Def.task {
-                    val log        = streams.value.log
-                    val targetBase = target.value
-                    val marker     = targetBase / "node_modules" / "koffi" / "package.json"
-                    val koffiRange = NpmBundleTemplate.KoffiSupportedRange
-                    val pjContent  = s"""{"name":"$packageName","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
-                    val pj         = targetBase / "package.json"
-                    if (!pj.exists() || IO.read(pj) != pjContent) {
-                        IO.createDirectory(targetBase)
-                        IO.write(pj, pjContent)
+                Test / compile := Def.uncached((Test / compile).dependsOn(Def.task {
+                    Def.uncached {
+                        val log        = streams.value.log
+                        val targetBase = target.value
+                        val marker     = targetBase / "node_modules" / "koffi" / "package.json"
+                        val koffiRange = NpmBundleTemplate.KoffiSupportedRange
+                        val pjContent  = s"""{"name":"$packageName","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
+                        val pj         = targetBase / "package.json"
+                        if (!pj.exists() || IO.read(pj) != pjContent) {
+                            IO.createDirectory(targetBase)
+                            IO.write(pj, pjContent)
+                        }
+                        if (!marker.exists()) {
+                            log.info(s"[$packageName] installing koffi@$koffiRange into $targetBase ...")
+                            // npm is npm.cmd on Windows, and CreateProcess resolves only .exe from a bare name.
+                            val npm = if (sys.props.getOrElse("os.name", "").toLowerCase.contains("win")) "npm.cmd" else "npm"
+                            val rc  = scala.sys.process.Process(
+                                Seq(npm, "install", "--no-audit", "--no-fund", "--silent"),
+                                targetBase
+                            ).!
+                            if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+                        }
                     }
-                    if (!marker.exists()) {
-                        log.info(s"[$packageName] installing koffi@$koffiRange into $targetBase ...")
-                        // npm is npm.cmd on Windows, and CreateProcess resolves only .exe from a bare name.
-                        val npm = if (sys.props.getOrElse("os.name", "").toLowerCase.contains("win")) "npm.cmd" else "npm"
-                        val rc  = scala.sys.process.Process(
-                            Seq(npm, "install", "--no-audit", "--no-fund", "--silent"),
-                            targetBase
-                        ).!
-                        if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
-                    }
-                }).value
+                }).value)
             )
     }
 
-    import autoImport._
+    import autoImport.*
 
     /** The projects that enable this plugin, narrowed to `only` when it names any. A project enables it
       * exactly when its settings carry ffiLibraries, which the plugin defaults for every project it is
@@ -248,9 +251,9 @@ object KyoFfiPlugin extends AutoPlugin {
             )
             val (finalState, failed) =
                 projects.foldLeft((state, Seq.empty[String])) { case ((st, bad), ref) =>
-                    Project.runTask(ref / ffiCompile, st) match {
-                        case Some((next, Value(_))) => (next, bad)
-                        case Some((next, Inc(_)))   => (next, bad :+ ref.project)
+                    SbtCompat.runTask(ref / ffiCompile, st) match {
+                        case Some((next, Right(_))) => (next, bad)
+                        case Some((next, Left(_)))  => (next, bad :+ ref.project)
                         case None                   => (st, bad :+ ref.project)
                     }
                 }
@@ -280,9 +283,9 @@ object KyoFfiPlugin extends AutoPlugin {
                 // this check its prebuilt pool. Without it the check sees only the natives this host
                 // compiled and reports every other platform missing.
                 val withReq = ex.appendWithSession(Seq(ref / ffiRequiredPlatforms := Nil), st)
-                Project.runTask(ref / ffiPackagingCheck, withReq) match {
-                    case Some((next, Value(_))) => (next, bad)
-                    case Some((next, Inc(_)))   => (next, bad :+ ref.project)
+                SbtCompat.runTask(ref / ffiPackagingCheck, withReq) match {
+                    case Some((next, Right(_))) => (next, bad)
+                    case Some((next, Left(_)))  => (next, bad :+ ref.project)
                     case None                   => (st, bad :+ ref.project)
                 }
             }
@@ -323,9 +326,9 @@ object KyoFfiPlugin extends AutoPlugin {
                 // because the format/architecture half is free signal that the producer toolchain
                 // names its artifacts truthfully.
                 // `publish / skip` is a task, not a setting, so it is evaluated rather than read.
-                val (afterSkip, skipped) = Project.runTask(ref / publish / skip, st) match {
-                    case Some((next, Value(v))) => (next, v)
-                    case Some((next, Inc(_)))   => (next, false)
+                val (afterSkip, skipped) = SbtCompat.runTask(ref / publish / skip, st) match {
+                    case Some((next, Right(v))) => (next, v)
+                    case Some((next, Left(_)))  => (next, false)
                     case None                   => (st, false)
                 }
                 val ex           = Project.extract(afterSkip)
@@ -349,9 +352,9 @@ object KyoFfiPlugin extends AutoPlugin {
                     Seq(ref / ffiRequiredPlatforms := requiredKeys),
                     afterSkip
                 )
-                Project.runTask(ref / ffiPackagingCheck, withReq) match {
-                    case Some((next, Value(_))) => (next, bad)
-                    case Some((next, Inc(_)))   => (next, bad :+ ref.project)
+                SbtCompat.runTask(ref / ffiPackagingCheck, withReq) match {
+                    case Some((next, Right(_))) => (next, bad)
+                    case Some((next, Left(_)))  => (next, bad :+ ref.project)
                     case None                   => (st, bad :+ ref.project)
                 }
             }
@@ -425,11 +428,11 @@ object KyoFfiPlugin extends AutoPlugin {
         ffiLibraryId := "kyo_ffi",
         ffiCSources  := {
             val cDir = (Compile / sourceDirectory).value / "c"
-            if (cDir.exists()) (cDir ** "*.c").get else Nil
+            if (cDir.exists()) (cDir ** "*.c").get() else Nil
         },
         ffiCHeaders := {
             val cDir = (Compile / sourceDirectory).value / "c"
-            if (cDir.exists()) (cDir ** "*.h").get else Nil
+            if (cDir.exists()) (cDir ** "*.h").get() else Nil
         },
         ffiIncludes := {
             val cDir = (Compile / sourceDirectory).value / "c"
@@ -454,7 +457,7 @@ object KyoFfiPlugin extends AutoPlugin {
         // Resolve kyo-ffi-codegen (and its transitive Scala 3 toolchain) from the project's
         // resolvers, matched to this plugin's version. The in-repo integration test overrides this
         // with the codegen project's own classpath (no resolution, no publishLocal round-trip).
-        ffiCodegenClasspath := {
+        ffiCodegenClasspath := Def.uncached {
             val log        = streams.value.log
             val depRes     = dependencyResolution.value
             val version    = CodegenBridge.pluginVersion
@@ -501,12 +504,12 @@ object KyoFfiPlugin extends AutoPlugin {
         // Incremental caching: we hash the SHA-256 of every input source file plus the
         // platform/library-id config. Re-invocations with an unchanged hash short-circuit
         // and return the previously-generated files without re-running the codegen.
-        ffiGenerate := {
+        ffiGenerate := Def.uncached {
             val log       = streams.value.log
             val out       = (Compile / sourceManaged).value / "kyo-ffi"
             val genTarget = target.value
             val classesIn = (Compile / classDirectory).value
-            val cp        = (Compile / dependencyClasspath).value.map(_.data.getAbsolutePath).toList
+            val cp        = SbtCompat.classpathFiles(Compile / dependencyClasspath).value.map(_.getAbsolutePath).toList
             val codegenCp = ffiCodegenClasspath.value.map(_.getAbsolutePath)
             val platform  = ffiTargetPlatform.value
             // Use unmanagedSources to avoid cyclic dependency with sourceGenerators.
@@ -550,7 +553,7 @@ object KyoFfiPlugin extends AutoPlugin {
             // firing only there (zero traits on a later compile just means the project removed them).
             def resolveTasty(): (Seq[String], Boolean) = {
                 val isBootstrap = collectTastyFiles(classesIn).isEmpty
-                val scratch     = (target.value / "ffi-tasty").toPath
+                val scratch     = (genTarget / "ffi-tasty").toPath
                 IO.delete(scratch.toFile)
                 val produced = CodegenBridge.compileSourcesToTasty(userSrcs, cp, scratch, log, codegenCp)
                 if (produced.isEmpty)
@@ -578,10 +581,9 @@ object KyoFfiPlugin extends AutoPlugin {
                     // failure (or a first compile that produced nothing yet): leave existing impls in
                     // place and let the real compile surface the error.
                     if (userSrcs.isEmpty && out.exists()) {
-                        import scala.collection.JavaConverters._
                         val orphans = {
                             val s = Files.walk(out.toPath)
-                            try s.iterator().asScala.filter(_.toString.endsWith("Impl.scala")).map(_.toFile).toList
+                            try SbtCompat.toList(s.iterator()).filter(_.toString.endsWith("Impl.scala")).map(_.toFile)
                             finally s.close()
                         }
                         orphans.foreach { f =>
@@ -662,14 +664,12 @@ object KyoFfiPlugin extends AutoPlugin {
                         val present: Seq[File] =
                             if (!out.exists()) Nil
                             else {
-                                import scala.collection.JavaConverters._
                                 val s = Files.walk(out.toPath)
-                                try {
-                                    s.iterator().asScala
+                                try
+                                    SbtCompat.toList(s.iterator())
                                         .filter(p => p.toString.endsWith("Impl.scala"))
                                         .map(_.toFile)
-                                        .toList
-                                } finally s.close()
+                                finally s.close()
                             }
                         val stale = present.filterNot(expectedFiles.contains)
                         if (stale.nonEmpty) {
@@ -704,7 +704,7 @@ object KyoFfiPlugin extends AutoPlugin {
 
         // Hook into sourceGenerators so sbt reruns the codegen when sources change.
         Compile / sourceGenerators += Def.task {
-            ffiGenerate.value
+            Def.uncached(ffiGenerate.value)
         }.taskValue,
 
         // ffiCompile branches by ffiTargetPlatform:
@@ -725,7 +725,7 @@ object KyoFfiPlugin extends AutoPlugin {
         // Incremental tracking: inputs are C sources + C headers + a hash of
         // (cc, flags, linkFlags, linkLibs, libraryId, staticLink, includes). When none
         // change the compiler is not re-invoked.
-        ffiCompile := {
+        ffiCompile := Def.uncached {
             val log       = streams.value.log
             val platform  = ffiTargetPlatform.value
             val targetDir = target.value / "ffi"
@@ -844,8 +844,8 @@ object KyoFfiPlugin extends AutoPlugin {
         },
 
         // ffiPackage: explicit task that copies artifacts; same body as the resource generator below.
-        ffiPackage        := ffiPackagedNatives.value,
-        ffiPackagingCheck := ffiPackagingCheckTask.value,
+        ffiPackage        := Def.uncached(ffiPackagedNatives.value),
+        ffiPackagingCheck := Def.uncached(ffiPackagingCheckTask.value),
 
         // Copy compiled artifacts (and any staged prebuilts) into the resource tree automatically.
         // On Native this is a no-op (ffiCompile returns Nil). On JVM and JS the
@@ -884,7 +884,7 @@ object KyoFfiPlugin extends AutoPlugin {
         Compile / javaOptions ++= ffiRuntimeJavaOptions.value,
         Test / javaOptions ++= ffiRuntimeJavaOptions.value,
         run / javaOptions ++= ffiRuntimeJavaOptions.value,
-        ffiClean := {
+        ffiClean := Def.uncached {
             val log = streams.value.log
             val out = (Compile / sourceManaged).value / "kyo-ffi"
             val ff  = target.value / "ffi"
@@ -892,7 +892,7 @@ object KyoFfiPlugin extends AutoPlugin {
             IO.delete(ff)
             log.info("[kyo-ffi-plugin] ffiClean: removed generated sources and compiled libs.")
         },
-        ffiCiWorkflow := {
+        ffiCiWorkflow := Def.uncached {
             val out = baseDirectory.value / ".github" / "workflows" / "ffi-native.yml"
             CiWorkflow.writeTemplate(out, ffiLibraryId.value)
             streams.value.log.info(s"[kyo-ffi-plugin] Wrote CI workflow template to $out")
@@ -904,7 +904,7 @@ object KyoFfiPlugin extends AutoPlugin {
         // rejects any koffi outside this range, so the plugin-generated template and
         // the runtime check share the same contract.
         // No-op if the user already has a `package.json` (their customization wins).
-        ffiNpmBundleTemplate := {
+        ffiNpmBundleTemplate := Def.uncached {
             val out = baseDirectory.value / "package.json"
             NpmBundleTemplate.writeTemplate(out, ffiLibraryId.value)
             streams.value.log.info(
@@ -912,7 +912,7 @@ object KyoFfiPlugin extends AutoPlugin {
             )
             out
         },
-        ffiDumpCcCommand := {
+        ffiDumpCcCommand := Def.uncached {
             val cc              = ffiCCompiler.value
             val family          = CCompiler.detectFamily(cc)
             val globalFlags     = ffiCFlags.value
@@ -968,7 +968,7 @@ object KyoFfiPlugin extends AutoPlugin {
         // NOT linked as an archive, so there is no archive path here. Scala Native places the
         // compiled C objects BEFORE these linkingOptions in the clang command, so the C's
         // references to the system-lib symbols resolve against the `-l` flags that follow.
-        ffiNativeLinkingOptions := {
+        ffiNativeLinkingOptions := Def.uncached {
             val platform = ffiTargetPlatform.value
             val libs     = ffiLibrariesResolved.value
             if (platform != "Native") Nil
@@ -1005,7 +1005,7 @@ object KyoFfiPlugin extends AutoPlugin {
         // system openssl headers (`SSL_CTX_set_min_proto_version` -> the `SSL_CTX_ctrl` macro) while the
         // link resolves against a BoringSSL archive that does not export `SSL_CTX_ctrl`, and nativeLink
         // fails with `undefined reference to SSL_CTX_ctrl`.
-        ffiNativeCompileOptions := {
+        ffiNativeCompileOptions := Def.uncached {
             val platform = ffiTargetPlatform.value
             val libs     = ffiLibrariesResolved.value
             if (platform != "Native") Nil
@@ -1017,16 +1017,16 @@ object KyoFfiPlugin extends AutoPlugin {
         // compiled into the consumer's binary but `-luring` never reaches the link, and it fails on symbols the
         // consumer never wrote. `nativeConfig` is per-project and does not cross a dependency edge, which is
         // what the manifests exist to bridge.
-        ffiNativeDependencyLinkingOptions := {
+        ffiNativeDependencyLinkingOptions := Def.uncached {
             val platform = ffiTargetPlatform.value
-            val cp       = (Compile / dependencyClasspath).value.map(_.data)
+            val cp       = SbtCompat.classpathFiles(Compile / dependencyClasspath).value
             val targetOs = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)._1
             if (platform != "Native") Nil
             else readNativeFlagManifests(cp, ffiNativeLinkFlagsDir, ffiNativeInBuildLinkFlagsDir, targetOs)
         },
-        ffiNativeDependencyCompileOptions := {
+        ffiNativeDependencyCompileOptions := Def.uncached {
             val platform = ffiTargetPlatform.value
-            val cp       = (Compile / dependencyClasspath).value.map(_.data)
+            val cp       = SbtCompat.classpathFiles(Compile / dependencyClasspath).value
             val targetOs = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)._1
             if (platform != "Native") Nil
             else readNativeFlagManifests(cp, ffiNativeCompileFlagsDir, ffiNativeInBuildCompileFlagsDir, targetOs)
@@ -1052,7 +1052,7 @@ object KyoFfiPlugin extends AutoPlugin {
         cp.flatMap { entry =>
             val inBuild = inBuildRelDir.foldLeft(entry)(_ / _)
             val dir     = if (inBuild.isDirectory) inBuild else relDir.foldLeft(entry)(_ / _)
-            if (dir.isDirectory) (dir * s"*-$targetOs.flags").get.flatMap(IO.readLines(_)) else Seq.empty[String]
+            if (dir.isDirectory) (dir * s"*-$targetOs.flags").get().flatMap(IO.readLines(_)) else Seq.empty[String]
         }.map(_.trim).filter(_.nonEmpty).distinct
 
     // --- helpers (settings/task fragments) --------------------------------------
@@ -1075,7 +1075,7 @@ object KyoFfiPlugin extends AutoPlugin {
         case Some(d) =>
             if (!d.isDirectory)
                 sys.error(s"[kyo-ffi-plugin] ffiPrebuiltDir is not an existing directory: ${d.getAbsolutePath}")
-            val files = (d ** "*").get.filter(f => f.isFile && !f.getName.startsWith("."))
+            val files = (d ** "*").get().filter(f => f.isFile && !f.getName.startsWith("."))
             files.map { f =>
                 CCompiler.parseArtifactName(f.getName) match {
                     case Some((id, os, arch)) => PrebuiltNative(f, id, os, arch)
@@ -1136,66 +1136,68 @@ object KyoFfiPlugin extends AutoPlugin {
         prebuiltNatives(prebuiltDir) ++ prebuiltNatives(poolDir).filter(p => declared.contains(p.libraryId))
 
     private def ffiPackagedNatives: Def.Initialize[Task[Seq[File]]] = Def.task {
-        val log         = streams.value.log
-        val compiled    = ffiCompile.value
-        val resDir      = (Compile / resourceManaged).value / "META-INF" / "native"
-        val platform    = ffiTargetPlatform.value
-        val libs        = ffiLibrariesResolved.value
-        val prebuiltDir = ffiPrebuiltDir.value
-        val poolDir     = ffiPrebuiltPool.value
+        Def.uncached {
+            val log         = streams.value.log
+            val compiled    = ffiCompile.value
+            val resDir      = (Compile / resourceManaged).value / "META-INF" / "native"
+            val platform    = ffiTargetPlatform.value
+            val libs        = ffiLibrariesResolved.value
+            val prebuiltDir = ffiPrebuiltDir.value
+            val poolDir     = ffiPrebuiltPool.value
 
-        val (targetOs, targetArch) = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)
+            val (targetOs, targetArch) = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)
 
-        val declared = libs.map(_.id).toSet
+            val declared = libs.map(_.id).toSet
 
-        // The pool is shared with other FFI modules, so take only this project's own ids and leave the
-        // rest alone; the strict directory below still rejects anything undeclared. A file that parses
-        // but belongs to another module is the normal case here, not a mistake.
-        val fromPool = prebuiltNatives(poolDir).filter(p => declared.contains(p.libraryId))
-        poolDir.foreach { d =>
-            val mine = fromPool.map(_.file.getName).sorted
-            log.info(
-                s"[kyo-ffi-plugin] ffiPrebuiltPool ${d.getAbsolutePath}: taking " +
-                    (if (mine.isEmpty) "nothing (no native here declares one of this project's ids)"
-                     else mine.mkString(", "))
-            )
+            // The pool is shared with other FFI modules, so take only this project's own ids and leave the
+            // rest alone; the strict directory below still rejects anything undeclared. A file that parses
+            // but belongs to another module is the normal case here, not a mistake.
+            val fromPool = prebuiltNatives(poolDir).filter(p => declared.contains(p.libraryId))
+            poolDir.foreach { d =>
+                val mine = fromPool.map(_.file.getName).sorted
+                log.info(
+                    s"[kyo-ffi-plugin] ffiPrebuiltPool ${d.getAbsolutePath}: taking " +
+                        (if (mine.isEmpty) "nothing (no native here declares one of this project's ids)"
+                         else mine.mkString(", "))
+                )
+            }
+
+            val prebuilt   = stagedPrebuilts(prebuiltDir, poolDir, declared)
+            val undeclared = prebuiltNatives(prebuiltDir).filterNot(p => declared.contains(p.libraryId))
+            if (undeclared.nonEmpty)
+                sys.error(
+                    s"[kyo-ffi-plugin] ffiPrebuiltDir stages natives for undeclared library ids: " +
+                        s"${undeclared.map(p => s"${p.file.getName} (id '${p.libraryId}')").mkString(", ")}. " +
+                        s"Declared ids: ${declared.toSeq.sorted.mkString("[", ", ", "]")}. Declare the id (an entry with " +
+                        s"no cSources is enough when only the prebuilt supplies it) or fix the filename."
+                )
+
+            // Prebuilt wins on a collision: drop each locally-compiled artifact whose (id, os, arch) a
+            // prebuilt also supplies, so the staged prebuilt is the one that lands in the resource path.
+            val overridden = prebuiltOverriddenCompiled(compiled, prebuilt)
+            if (overridden.nonEmpty)
+                log.info(
+                    s"[kyo-ffi-plugin] ffiPackage: ${overridden.size} locally-compiled native(s) overridden by a staged " +
+                        s"prebuilt for the same (id, os, arch): ${overridden.map(_.getName).sorted.mkString(", ")}."
+                )
+            val compiledKept = compiled.filterNot(overridden.contains)
+
+            val local =
+                if (compiledKept.isEmpty) Seq.empty[File]
+                else Packager.copyForPlatformMulti(platform, groupArtifactsByLibrary(compiledKept, libs), resDir, targetOs, targetArch)
+
+            val staged = prebuilt.groupBy(p => (p.os, p.arch)).toSeq.sortBy(_._1).flatMap {
+                case ((os, arch), group) =>
+                    Packager.copyForPlatformMulti(platform, groupArtifactsByLibrary(group.map(_.file), libs), resDir, os, arch)
+            }
+            if (staged.nonEmpty)
+                log.info(
+                    s"[kyo-ffi-plugin] ffiPackage: staged ${staged.size} prebuilt native(s) from " +
+                        s"${prebuiltDir.map(_.getAbsolutePath).getOrElse("")} for " +
+                        s"${prebuilt.map(p => s"${p.os}-${p.arch}").distinct.sorted.mkString(", ")}."
+                )
+            local ++ staged
         }
-
-        val prebuilt   = stagedPrebuilts(prebuiltDir, poolDir, declared)
-        val undeclared = prebuiltNatives(prebuiltDir).filterNot(p => declared.contains(p.libraryId))
-        if (undeclared.nonEmpty)
-            sys.error(
-                s"[kyo-ffi-plugin] ffiPrebuiltDir stages natives for undeclared library ids: " +
-                    s"${undeclared.map(p => s"${p.file.getName} (id '${p.libraryId}')").mkString(", ")}. " +
-                    s"Declared ids: ${declared.toSeq.sorted.mkString("[", ", ", "]")}. Declare the id (an entry with " +
-                    s"no cSources is enough when only the prebuilt supplies it) or fix the filename."
-            )
-
-        // Prebuilt wins on a collision: drop each locally-compiled artifact whose (id, os, arch) a
-        // prebuilt also supplies, so the staged prebuilt is the one that lands in the resource path.
-        val overridden = prebuiltOverriddenCompiled(compiled, prebuilt)
-        if (overridden.nonEmpty)
-            log.info(
-                s"[kyo-ffi-plugin] ffiPackage: ${overridden.size} locally-compiled native(s) overridden by a staged " +
-                    s"prebuilt for the same (id, os, arch): ${overridden.map(_.getName).sorted.mkString(", ")}."
-            )
-        val compiledKept = compiled.filterNot(overridden.contains)
-
-        val local =
-            if (compiledKept.isEmpty) Seq.empty[File]
-            else Packager.copyForPlatformMulti(platform, groupArtifactsByLibrary(compiledKept, libs), resDir, targetOs, targetArch)
-
-        val staged = prebuilt.groupBy(p => (p.os, p.arch)).toSeq.sortBy(_._1).flatMap {
-            case ((os, arch), group) =>
-                Packager.copyForPlatformMulti(platform, groupArtifactsByLibrary(group.map(_.file), libs), resDir, os, arch)
-        }
-        if (staged.nonEmpty)
-            log.info(
-                s"[kyo-ffi-plugin] ffiPackage: staged ${staged.size} prebuilt native(s) from " +
-                    s"${prebuiltDir.map(_.getAbsolutePath).getOrElse("")} for " +
-                    s"${prebuilt.map(p => s"${p.os}-${p.arch}").distinct.sorted.mkString(", ")}."
-            )
-        local ++ staged
     }
 
     /** The `<id> has no native for <key>` complaints for a required platform set, one per (declared
@@ -1242,49 +1244,51 @@ object KyoFfiPlugin extends AutoPlugin {
       * No-op on Native, which links its C into the binary and stages no shared library at all.
       */
     private def ffiPackagingCheckTask: Def.Initialize[Task[Unit]] = Def.task {
-        val log      = streams.value.log
-        val staged   = ffiPackagedNatives.value
-        val platform = ffiTargetPlatform.value
-        val required = ffiRequiredPlatforms.value
-        val declared = ffiLibrariesResolved.value
-        val module   = name.value
-        if (platform == "Native") ()
-        else {
-            // Every staged file sits directly under its own `<os>-<arch>` directory, for both the JVM
-            // (META-INF/native/...) and the JS (kyo-ffi/native/...) layouts.
-            val byPlatform = staged.map(f => (f.getParentFile.getName, f))
+        Def.uncached {
+            val log      = streams.value.log
+            val staged   = ffiPackagedNatives.value
+            val platform = ffiTargetPlatform.value
+            val required = ffiRequiredPlatforms.value
+            val declared = ffiLibrariesResolved.value
+            val module   = name.value
+            if (platform == "Native") ()
+            else {
+                // Every staged file sits directly under its own `<os>-<arch>` directory, for both the JVM
+                // (META-INF/native/...) and the JS (kyo-ffi/native/...) layouts.
+                val byPlatform = staged.map(f => (f.getParentFile.getName, f))
 
-            val mismatches = byPlatform.flatMap { case (key, file) => NativeArtifactFormat.mismatch(key, file) }
-            if (mismatches.nonEmpty)
-                sys.error(
-                    s"[kyo-ffi-plugin] $module: ${mismatches.size} staged native(s) do not match the platform " +
-                        s"directory they are in: ${mismatches.sorted.mkString("; ")}."
-                )
-
-            if (required.nonEmpty) {
-                val have = byPlatform.flatMap { case (key, f) =>
-                    NativeArtifactFormat.libraryIdOf(f.getName).map(id => (id, key))
-                }.toSet
-                // Requiredness comes from the declared libraries rather than the staged tree; see
-                // missingRequiredNatives for why, and for the two rules it turns on.
-                val checked = declared.filter(_.cSources.nonEmpty)
-                val missing = missingRequiredNatives(declared, required, have)
-                if (missing.nonEmpty)
+                val mismatches = byPlatform.flatMap { case (key, file) => NativeArtifactFormat.mismatch(key, file) }
+                if (mismatches.nonEmpty)
                     sys.error(
-                        s"[kyo-ffi-plugin] $module: the staged native set is incomplete for the required " +
-                            s"platforms ${required.sorted.mkString("[", ", ", "]")}: ${missing.sorted.mkString("; ")}. " +
-                            s"Stage the missing producer's artifacts through ffiPrebuiltDir, or drop the platform " +
-                            s"from ffiRequiredPlatforms."
+                        s"[kyo-ffi-plugin] $module: ${mismatches.size} staged native(s) do not match the platform " +
+                            s"directory they are in: ${mismatches.sorted.mkString("; ")}."
                     )
-                log.info(
-                    s"[kyo-ffi-plugin] $module: ffiPackagingCheck passed, ${checked.size} declared librar(y/ies) " +
-                        s"complete for ${required.sorted.mkString(", ")}."
-                )
-            } else
-                log.info(
-                    s"[kyo-ffi-plugin] $module: ffiPackagingCheck passed, ${staged.size} staged native(s) match " +
-                        s"their platform directories (no ffiRequiredPlatforms set)."
-                )
+
+                if (required.nonEmpty) {
+                    val have = byPlatform.flatMap { case (key, f) =>
+                        NativeArtifactFormat.libraryIdOf(f.getName).map(id => (id, key))
+                    }.toSet
+                    // Requiredness comes from the declared libraries rather than the staged tree; see
+                    // missingRequiredNatives for why, and for the two rules it turns on.
+                    val checked = declared.filter(_.cSources.nonEmpty)
+                    val missing = missingRequiredNatives(declared, required, have)
+                    if (missing.nonEmpty)
+                        sys.error(
+                            s"[kyo-ffi-plugin] $module: the staged native set is incomplete for the required " +
+                                s"platforms ${required.sorted.mkString("[", ", ", "]")}: ${missing.sorted.mkString("; ")}. " +
+                                s"Stage the missing producer's artifacts through ffiPrebuiltDir, or drop the platform " +
+                                s"from ffiRequiredPlatforms."
+                        )
+                    log.info(
+                        s"[kyo-ffi-plugin] $module: ffiPackagingCheck passed, ${checked.size} declared librar(y/ies) " +
+                            s"complete for ${required.sorted.mkString(", ")}."
+                    )
+                } else
+                    log.info(
+                        s"[kyo-ffi-plugin] $module: ffiPackagingCheck passed, ${staged.size} staged native(s) match " +
+                            s"their platform directories (no ffiRequiredPlatforms set)."
+                    )
+            }
         }
     }
 
@@ -1300,29 +1304,31 @@ object KyoFfiPlugin extends AutoPlugin {
       * generator does not churn `nativeLink`'s input hash on every build.
       */
     private def ffiNativeResourceGenerator: Def.Initialize[Task[Seq[File]]] = Def.task {
-        val platform = ffiTargetPlatform.value
-        val log      = streams.value.log
-        val libs     = ffiLibrariesResolved.value
-        if (platform != "Native") Seq.empty[File]
-        else {
-            val destDir = (Compile / resourceManaged).value / "scala-native"
-            // Headers travel with the sources: Scala Native compiles the copies in destDir, so a source
-            // that includes a project-local header cannot resolve it unless the header is copied too.
-            // Without this a `#include "kyo_net_api.h"` compiles everywhere except Native, where it
-            // fails with "fatal error: no such file".
-            val sources = (libs.flatMap(_.cSources) ++ libs.flatMap(_.cHeaders)).distinct
-            if (sources.isEmpty) Seq.empty[File]
+        Def.uncached {
+            val platform = ffiTargetPlatform.value
+            val log      = streams.value.log
+            val libs     = ffiLibrariesResolved.value
+            if (platform != "Native") Seq.empty[File]
             else {
-                IO.createDirectory(destDir)
-                sources.map { src =>
-                    val dest = destDir / src.getName
-                    // Only copy when content differs so the generated resource (and thus
-                    // nativeLink's classpath hash) stays stable across no-change builds.
-                    if (!dest.exists() || !IO.read(dest).equals(IO.read(src))) {
-                        IO.copyFile(src, dest, preserveLastModified = true)
-                        log.info(s"[kyo-ffi-plugin] Native: bundled C source ${src.getName} -> ${dest.getAbsolutePath}")
+                val destDir = (Compile / resourceManaged).value / "scala-native"
+                // Headers travel with the sources: Scala Native compiles the copies in destDir, so a source
+                // that includes a project-local header cannot resolve it unless the header is copied too.
+                // Without this a `#include "kyo_net_api.h"` compiles everywhere except Native, where it
+                // fails with "fatal error: no such file".
+                val sources = (libs.flatMap(_.cSources) ++ libs.flatMap(_.cHeaders)).distinct
+                if (sources.isEmpty) Seq.empty[File]
+                else {
+                    IO.createDirectory(destDir)
+                    sources.map { src =>
+                        val dest = destDir / src.getName
+                        // Only copy when content differs so the generated resource (and thus
+                        // nativeLink's classpath hash) stays stable across no-change builds.
+                        if (!dest.exists() || !IO.read(dest).equals(IO.read(src))) {
+                            IO.copyFile(src, dest, preserveLastModified = true)
+                            log.info(s"[kyo-ffi-plugin] Native: bundled C source ${src.getName} -> ${dest.getAbsolutePath}")
+                        }
+                        dest
                     }
-                    dest
                 }
             }
         }
@@ -1383,33 +1389,35 @@ object KyoFfiPlugin extends AutoPlugin {
       * a now-flagless build does not leak a previous build's flags downstream.
       */
     private def ffiNativeFlagsManifestGenerator: Def.Initialize[Task[Seq[File]]] = Def.task {
-        // All task/setting lookups are hoisted out of the `if` (sbt evaluates task dependencies eagerly
-        // regardless of branch; on JVM/JS the FFI-flag tasks return Nil, so this is a cheap no-op).
-        val platform     = ffiTargetPlatform.value
-        val linkFlags    = ffiNativeLinkingOptions.value
-        val compileFlags = ffiNativeCompileOptions.value
-        val resManaged   = (Compile / resourceManaged).value
-        val moduleName   = name.value
-        val targetOs     = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)._1
-        val log          = streams.value.log
-        // The `-l` names that only resolve inside a vendored tree this artifact does not ship. They travel with the tree, so they leave
-        // with it: see `partitionPortableFlags`.
-        val vendoredLinkLibs =
-            ffiLibrariesResolved.value.filter(_.libDirs.nonEmpty).flatMap(_.resolvedLinkLibs(targetOs)).distinct.toSet
-        if (platform != "Native") Seq.empty[File]
-        else {
-            val (portableLink, droppedLink)       = partitionPortableFlags(linkFlags, vendoredLinkLibs)
-            val (portableCompile, droppedCompile) = partitionPortableFlags(compileFlags, vendoredLinkLibs)
-            val dropped                           = (droppedLink ++ droppedCompile).distinct
-            if (dropped.nonEmpty)
-                log.debug(
-                    s"[kyo-ffi-plugin] $moduleName: ${dropped.size} host-specific flag(s) kept out of the packaged " +
-                        s"native-flag manifest: ${dropped.mkString(" ")}"
-                )
-            writeFfiManifest(resManaged, ffiNativeLinkFlagsDir, s"$moduleName-$targetOs.flags", portableLink) ++
-                writeFfiManifest(resManaged, ffiNativeCompileFlagsDir, s"$moduleName-$targetOs.flags", portableCompile) ++
-                writeFfiManifest(resManaged, ffiNativeInBuildLinkFlagsDir, s"$moduleName-$targetOs.flags", linkFlags) ++
-                writeFfiManifest(resManaged, ffiNativeInBuildCompileFlagsDir, s"$moduleName-$targetOs.flags", compileFlags)
+        Def.uncached {
+            // All task/setting lookups are hoisted out of the `if` (sbt evaluates task dependencies eagerly
+            // regardless of branch; on JVM/JS the FFI-flag tasks return Nil, so this is a cheap no-op).
+            val platform     = ffiTargetPlatform.value
+            val linkFlags    = ffiNativeLinkingOptions.value
+            val compileFlags = ffiNativeCompileOptions.value
+            val resManaged   = (Compile / resourceManaged).value
+            val moduleName   = name.value
+            val targetOs     = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)._1
+            val log          = streams.value.log
+            // The `-l` names that only resolve inside a vendored tree this artifact does not ship. They travel with the tree, so they leave
+            // with it: see `partitionPortableFlags`.
+            val vendoredLinkLibs =
+                ffiLibrariesResolved.value.filter(_.libDirs.nonEmpty).flatMap(_.resolvedLinkLibs(targetOs)).distinct.toSet
+            if (platform != "Native") Seq.empty[File]
+            else {
+                val (portableLink, droppedLink)       = partitionPortableFlags(linkFlags, vendoredLinkLibs)
+                val (portableCompile, droppedCompile) = partitionPortableFlags(compileFlags, vendoredLinkLibs)
+                val dropped                           = (droppedLink ++ droppedCompile).distinct
+                if (dropped.nonEmpty)
+                    log.debug(
+                        s"[kyo-ffi-plugin] $moduleName: ${dropped.size} host-specific flag(s) kept out of the packaged " +
+                            s"native-flag manifest: ${dropped.mkString(" ")}"
+                    )
+                writeFfiManifest(resManaged, ffiNativeLinkFlagsDir, s"$moduleName-$targetOs.flags", portableLink) ++
+                    writeFfiManifest(resManaged, ffiNativeCompileFlagsDir, s"$moduleName-$targetOs.flags", portableCompile) ++
+                    writeFfiManifest(resManaged, ffiNativeInBuildLinkFlagsDir, s"$moduleName-$targetOs.flags", linkFlags) ++
+                    writeFfiManifest(resManaged, ffiNativeInBuildCompileFlagsDir, s"$moduleName-$targetOs.flags", compileFlags)
+            }
         }
     }
 
@@ -1421,7 +1429,7 @@ object KyoFfiPlugin extends AutoPlugin {
       * the in-build answer available exactly where it is true.
       */
     private def ffiPackageBinFlagsFilter: Seq[Setting[?]] = Seq(
-        Compile / packageBin / mappings := {
+        Compile / packageBin / mappings := Def.uncached {
             val inBuild = Set(ffiNativeInBuildLinkFlagsDir.mkString("/"), ffiNativeInBuildCompileFlagsDir.mkString("/"))
             (Compile / packageBin / mappings).value.filterNot { case (_, path) =>
                 inBuild.exists(dir => path.replace('\\', '/').startsWith(dir + "/"))
@@ -1491,27 +1499,29 @@ object KyoFfiPlugin extends AutoPlugin {
       * `native` id with no file in the layout is precisely the broken-leg case a check should reject.
       */
     private def ffiLibraryStateManifestGenerator: Def.Initialize[Task[Seq[File]]] = Def.task {
-        val platform = ffiTargetPlatform.value
-        val libs     = ffiLibrariesResolved.value
-        val stubs    = ffiStubLibraries.value.toSet
-        val prebuilt =
-            stagedPrebuilts(ffiPrebuiltDir.value, ffiPrebuiltPool.value, libs.map(_.id).toSet).map(_.libraryId).toSet
-        val resManaged = (Compile / resourceManaged).value
-        val moduleName = name.value
-        val targetTag  = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value) match {
-            case (os, arch) => s"$os-$arch"
-        }
-        if (platform == "Native") Seq.empty[File]
-        else {
-            val states = libs.map { lib =>
-                val state =
-                    if (lib.cSources.nonEmpty && lib.buildsOnTarget(targetTag)) {
-                        if (stubs.contains(lib.id)) "stub" else "native"
-                    } else if (prebuilt.contains(lib.id)) "prebuilt"
-                    else "absent"
-                s"${lib.id}=$state"
+        Def.uncached {
+            val platform = ffiTargetPlatform.value
+            val libs     = ffiLibrariesResolved.value
+            val stubs    = ffiStubLibraries.value.toSet
+            val prebuilt =
+                stagedPrebuilts(ffiPrebuiltDir.value, ffiPrebuiltPool.value, libs.map(_.id).toSet).map(_.libraryId).toSet
+            val resManaged = (Compile / resourceManaged).value
+            val moduleName = name.value
+            val targetTag  = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value) match {
+                case (os, arch) => s"$os-$arch"
             }
-            writeFfiManifest(resManaged, ffiLibraryStateDir, moduleName + ".state", states.sorted)
+            if (platform == "Native") Seq.empty[File]
+            else {
+                val states = libs.map { lib =>
+                    val state =
+                        if (lib.cSources.nonEmpty && lib.buildsOnTarget(targetTag)) {
+                            if (stubs.contains(lib.id)) "stub" else "native"
+                        } else if (prebuilt.contains(lib.id)) "prebuilt"
+                        else "absent"
+                    s"${lib.id}=$state"
+                }
+                writeFfiManifest(resManaged, ffiLibraryStateDir, moduleName + ".state", states.sorted)
+            }
         }
     }
 
@@ -1559,33 +1569,35 @@ object KyoFfiPlugin extends AutoPlugin {
       * reflection-free. No-op on Native (which links its C at build time and loads nothing at runtime).
       */
     private def ffiNativeManifestGenerator: Def.Initialize[Task[Seq[File]]] = Def.task {
-        // Force the codegen so the persisted trait -> library-id index is fresh, then read it.
-        val _                      = ffiGenerate.value
-        val platform               = ffiTargetPlatform.value
-        val libs                   = ffiLibrariesResolved.value
-        val prebuilt               = stagedPrebuilts(ffiPrebuiltDir.value, ffiPrebuiltPool.value, libs.map(_.id).toSet)
-        val resManaged             = (Compile / resourceManaged).value
-        val moduleName             = name.value
-        val projTarget             = target.value
-        val moduleVer              = version.value
-        val (targetOs, targetArch) = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)
-        if (platform == "Native") Seq.empty[File]
-        else {
-            val targetTag = s"$targetOs-$targetArch"
-            val idBlocks  = libs.sortBy(_.id).flatMap { lib =>
-                val local =
-                    if (lib.cSources.nonEmpty && lib.buildsOnTarget(targetTag)) Set(targetTag) else Set.empty[String]
-                val staged    = prebuilt.filter(_.libraryId == lib.id).map(p => s"${p.os}-${p.arch}").toSet
-                val platforms = (local ++ staged).toSeq.sorted
-                Seq(
-                    s"${lib.id}.platforms=${platforms.mkString(",")}",
-                    s"${lib.id}.version=$moduleVer",
-                    s"${lib.id}.minRuntime=$moduleVer"
-                )
+        Def.uncached {
+            // Force the codegen so the persisted trait -> library-id index is fresh, then read it.
+            val _                      = ffiGenerate.value
+            val platform               = ffiTargetPlatform.value
+            val libs                   = ffiLibrariesResolved.value
+            val prebuilt               = stagedPrebuilts(ffiPrebuiltDir.value, ffiPrebuiltPool.value, libs.map(_.id).toSet)
+            val resManaged             = (Compile / resourceManaged).value
+            val moduleName             = name.value
+            val projTarget             = target.value
+            val moduleVer              = version.value
+            val (targetOs, targetArch) = CCompiler.resolveTargetOsArch(ffiTargetOsArch.value)
+            if (platform == "Native") Seq.empty[File]
+            else {
+                val targetTag = s"$targetOs-$targetArch"
+                val idBlocks  = libs.sortBy(_.id).flatMap { lib =>
+                    val local =
+                        if (lib.cSources.nonEmpty && lib.buildsOnTarget(targetTag)) Set(targetTag) else Set.empty[String]
+                    val staged    = prebuilt.filter(_.libraryId == lib.id).map(p => s"${p.os}-${p.arch}").toSet
+                    val platforms = (local ++ staged).toSeq.sorted
+                    Seq(
+                        s"${lib.id}.platforms=${platforms.mkString(",")}",
+                        s"${lib.id}.version=$moduleVer",
+                        s"${lib.id}.minRuntime=$moduleVer"
+                    )
+                }
+                val traitLines =
+                    readTraitLibraryIndex(projTarget).sortBy(_._1).map { case (fqcn, library) => s"trait.$fqcn=$library" }
+                writeFfiManifest(resManaged, ffiNativeManifestDir, moduleName + ".manifest", idBlocks ++ traitLines)
             }
-            val traitLines =
-                readTraitLibraryIndex(projTarget).sortBy(_._1).map { case (fqcn, library) => s"trait.$fqcn=$library" }
-            writeFfiManifest(resManaged, ffiNativeManifestDir, moduleName + ".manifest", idBlocks ++ traitLines)
         }
     }
 
@@ -1595,22 +1607,24 @@ object KyoFfiPlugin extends AutoPlugin {
       * tracing agent. JVM only: JS and Native modules persist no content, so this generates nothing.
       */
     private def ffiReachabilityMetadataGenerator: Def.Initialize[Task[Seq[File]]] = Def.task {
-        // Force the codegen so the persisted reachability metadata is fresh, then copy it into managed resources.
-        val _          = ffiGenerate.value
-        val projTarget = target.value
-        val resManaged = (Compile / resourceManaged).value
-        val moduleName = name.value
-        val src        = ffiReachabilityMetadataFile(projTarget)
-        if (!src.exists()) Seq.empty[File]
-        else {
-            val content = IO.read(src)
-            if (content.trim.isEmpty) Seq.empty[File]
+        Def.uncached {
+            // Force the codegen so the persisted reachability metadata is fresh, then copy it into managed resources.
+            val _          = ffiGenerate.value
+            val projTarget = target.value
+            val resManaged = (Compile / resourceManaged).value
+            val moduleName = name.value
+            val src        = ffiReachabilityMetadataFile(projTarget)
+            if (!src.exists()) Seq.empty[File]
             else {
-                val dest =
-                    resManaged / "META-INF" / "native-image" / "io.getkyo" / moduleName / "reachability-metadata.json"
-                IO.createDirectory(dest.getParentFile)
-                if (!dest.exists() || IO.read(dest) != content) IO.write(dest, content)
-                Seq(dest)
+                val content = IO.read(src)
+                if (content.trim.isEmpty) Seq.empty[File]
+                else {
+                    val dest =
+                        resManaged / "META-INF" / "native-image" / "io.getkyo" / moduleName / "reachability-metadata.json"
+                    IO.createDirectory(dest.getParentFile)
+                    if (!dest.exists() || IO.read(dest) != content) IO.write(dest, content)
+                    Seq(dest)
+                }
             }
         }
     }
@@ -1742,7 +1756,7 @@ object KyoFfiPlugin extends AutoPlugin {
         // Kahn's algorithm preserving input order among ready-to-emit nodes.
         val inputIndex = libs.zipWithIndex.map { case (l, i) => l.id -> i }.toMap
         val incoming   = scala.collection.mutable.Map.empty[String, scala.collection.mutable.Set[String]]
-        libs.foreach(l => incoming(l.id) = scala.collection.mutable.Set(l.dependsOn: _*))
+        libs.foreach(l => incoming(l.id) = scala.collection.mutable.Set.empty[String] ++ l.dependsOn)
         val result    = scala.collection.mutable.ListBuffer.empty[FfiLibrary]
         val remaining = scala.collection.mutable.Set.empty[String] ++ libs.map(_.id)
         while (remaining.nonEmpty) {
@@ -1813,14 +1827,12 @@ object KyoFfiPlugin extends AutoPlugin {
     private def collectTastyFiles(dir: File): Seq[String] = {
         if (!dir.exists()) Nil
         else {
-            import scala.collection.JavaConverters._
             val stream = Files.walk(dir.toPath)
-            try {
-                stream.iterator().asScala
+            try
+                SbtCompat.toList(stream.iterator())
                     .filter(p => p.toString.endsWith(".tasty"))
                     .map(_.toAbsolutePath.toString)
-                    .toList
-            } finally stream.close()
+            finally stream.close()
         }
     }
 }

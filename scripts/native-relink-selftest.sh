@@ -43,8 +43,8 @@ if [ "${1:-}" = "--self-test" ]; then
     SELFDIR=$(mktemp -d)
     trap 'rm -rf "$SELFDIR"' EXIT
 
-    WORKDIR_REL="kyo-data/native/target/scala-3.x/native-test"
-    CLASSES_REL="kyo-data/native/target/scala-3.x/classes"
+    WORKDIR_REL="target/out/native0.5/scala-3.x/kyo-data/native-test"
+    CLASSES_REL="target/out/native0.5/scala-3.x/kyo-data/classes"
 
     # Build a fake repo whose layout matches what the real script discovers, plus a stub sbt whose
     # behaviour per invocation is read from a scenario file. The stub emulates the build AND the
@@ -140,7 +140,7 @@ STUB
 
     # 1b. Both links start sbt with the link role's heap, as ci-test.sh's link batches do.
     link_heap=$(. "$(dirname "$SELF")/sbt-heap-lib.sh" 2>/dev/null; sbt_heap link)
-    if [ -n "$link_heap" ] && [ "$(grep -cxF -- "$link_heap kyo-dataNative/Test/nativeLink" "$SELFDIR/repo/calls.log")" = 2 ]
+    if [ -n "$link_heap" ] && [ "$(grep -cxF -- "--server $link_heap kyo-dataNative/Test/nativeLink" "$SELFDIR/repo/calls.log")" = 2 ]
     then record ok "both links run with the link role's heap"
     else record no "both links run with the link role's heap"; fi
 
@@ -219,16 +219,19 @@ fail() { echo "=== [native-relink] FAILED: $* ===" >&2; exit "${2:-1}"; }
 # The single sbt invocation shape under test. CI=1 is what arms the `native-settings` drop hook, which
 # reads the environment rather than a setting.
 link() {
-    log "$1: CI=1 $SBT_CMD $HEAP $PROJECT/Test/nativeLink"
-    ( cd "$ROOT" && CI=1 "$SBT_CMD" "$HEAP" "$PROJECT/Test/nativeLink" ) 2>&1 | tee "$LOG"
+    log "$1: CI=1 $SBT_CMD --server $HEAP $PROJECT/Test/nativeLink"
+    ( cd "$ROOT" && CI=1 "$SBT_CMD" --server "$HEAP" "$PROJECT/Test/nativeLink" ) 2>&1 | tee "$LOG"
     return "${PIPESTATUS[0]}"
 }
 
-# Newest <module>/native/target/scala-*/<name>, so a repo carrying more than one Scala version resolves
-# to the one the link just wrote.
+# Newest Native output directory for <name>, supporting sbt 2's unified target/out/native*/scala-*/<module>/
+# layout as well as sbt 1's <module>/native/target/scala-*/ layout.
 resolve() {
     local name="$1" newest="" candidate
-    for candidate in "$ROOT/$MODULE"/native/target/scala-*/"$name"; do
+    for candidate in \
+        "$ROOT"/target/out/native*/scala-*/"$MODULE"/"$name" \
+        "$ROOT"/target/out/native*/scala-*/"$PROJECT"/"$name" \
+        "$ROOT/$MODULE"/native/target/scala-*/"$name"; do
         [ -e "$candidate" ] || continue
         [ -z "$newest" ] && newest="$candidate"
         [ "$candidate" -nt "$newest" ] && newest="$candidate"
@@ -277,12 +280,12 @@ log "module $MODULE"
 link "first link" || fail "first link of $PROJECT/Test/nativeLink"
 
 WORKDIR="$(resolve native-test)"
-[ -n "$WORKDIR" ] || fail "no native-test work directory under $MODULE/native/target/scala-*"
+[ -n "$WORKDIR" ] || fail "no native-test work directory under target/out/native*/scala-*/$MODULE or $MODULE/native/target/scala-*"
 assert_pruned "$WORKDIR" "first link"
 assert_non_executable_stack "first link"
 
 CLASSES="$(resolve classes)"
-[ -n "$CLASSES" ] || fail "no classes directory under $MODULE/native/target/scala-*" 2
+[ -n "$CLASSES" ] || fail "no classes directory under target/out/native*/scala-*/$MODULE or $MODULE/native/target/scala-*" 2
 NIR="$(find "$CLASSES" -name '*.nir' -type f 2>/dev/null | head -n1)"
 [ -n "$NIR" ] || fail "no .nir on $MODULE's Native classpath, nothing to invalidate" 2
 

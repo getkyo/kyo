@@ -17,8 +17,8 @@ lazy val root = (project in file("."))
         // discovered and its impl kept. This asserts the old impl is gone and the new one is present.
         TaskKey[Unit]("assertRenamed") := {
             val gen   = (Compile / sourceManaged).value / "kyo-ffi"
-            val alpha = (gen ** "AlphaBindingsImpl.scala").get
-            val beta  = (gen ** "BetaBindingsImpl.scala").get
+            val alpha = (gen ** "AlphaBindingsImpl.scala").get()
+            val beta  = (gen ** "BetaBindingsImpl.scala").get()
             if (alpha.nonEmpty)
                 sys.error(s"stale impl survived rename: ${alpha.map(_.getAbsolutePath).mkString(", ")}")
             if (beta.isEmpty)

@@ -64,9 +64,15 @@ private[compat] object CompatConformance {
                 val resourcePath = s"$ResourceRoot/$scope/$rel"
                 val stream       = getClass.getClassLoader.getResourceAsStream(resourcePath)
                 if (stream == null) sys.error(s"kyo-compat: missing bundled conformance resource '$resourcePath'")
-                val dest = outDir / rel
-                try IO.transfer(stream, dest)
-                finally stream.close()
+                val dest  = outDir / rel
+                val bytes =
+                    try IO.readBytes(stream)
+                    finally stream.close()
+                // Skip rewriting identical files so Zinc does not recompile conformance suites on every build.
+                if (!dest.isFile || !java.util.Arrays.equals(IO.readBytes(dest), bytes)) {
+                    IO.createDirectory(dest.getParentFile)
+                    IO.write(dest, bytes)
+                }
                 dest
         }
     }

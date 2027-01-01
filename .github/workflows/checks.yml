@@ -233,15 +233,14 @@ jobs:
       - name: Class names
         shell: bash
         run: |
-          scripts/sbt.sh tool 'checkClassNames --self-test'
           if [ "${{ github.event_name }}" != pull_request ]; then
-            scripts/sbt.sh classnames 'checkClassNames JVM --write-index target/classnames-index.tsv'
+            scripts/sbt.sh classnames 'checkClassNames --self-test; checkClassNames JVM --write-index target/classnames-index.tsv'
             git rev-parse HEAD > target/classnames-index.sha
             exit 0
           fi
           indexed="$(cat target/classnames-index.sha 2>/dev/null || true)"
           if [ -n "$indexed" ] && { git cat-file -e "$indexed^{commit}" 2>/dev/null || git fetch -q origin "$indexed"; }; then
-            scripts/sbt.sh tool "testKyo --dry-run --plan-file target/classnames-plan $indexed JVM"
+            scripts/sbt.sh tool "checkClassNames --self-test; testKyo --dry-run --plan-file target/classnames-plan $indexed JVM"
             if [ ! -s target/classnames-plan ]; then
               echo "No JVM project differs from $indexed; no class can have changed."
               exit 0
@@ -249,7 +248,7 @@ jobs:
             scripts/sbt.sh classnames "checkClassNames JVM --modules $(paste -sd, target/classnames-plan) --index target/classnames-index.tsv"
           else
             echo "No usable class-name index; checking every project."
-            scripts/sbt.sh classnames 'checkClassNames JVM'
+            scripts/sbt.sh classnames 'checkClassNames --self-test; checkClassNames JVM'
           fi
 
       - name: Save class-name index

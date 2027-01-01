@@ -23,21 +23,45 @@ object FormatOnCompile extends AutoPlugin {
     override def requires = ScalafmtPlugin
 
     /** The build sets `Global / concurrentRestrictions` wholesale, after every plugin's `globalSettings`, so it lists this rather than
-      * the plugin appending it.
+      * the plugin appending it. Allows up to 4 concurrent scalafmt tasks across distinct modules while guaranteeing at most one scalafmt
+      * task runs at a time per cross-project root directory (whose platform rows share `shared/src/...`).
       */
-    val restriction: Tags.Rule = Tags.limit(ConcurrentRestrictionTags.Scalafmt, 1)
+    private val DirTagPrefix = "scalafmt-dir:"
+
+    val restriction: Tags.Rule = Tags.customLimit { tags =>
+        tags.getOrElse(ConcurrentRestrictionTags.Scalafmt, 0) <= 4 &&
+        tags.forall { case (tag, count) => !tag.name.startsWith(DirTagPrefix) || count <= 1 }
+    }
 
     override def buildSettings: Seq[Setting[?]] = Seq(
         scalafmtLogOnEachError := true
     )
 
-    override def projectSettings: Seq[Setting[?]] = Seq(
-        scalafmtOnCompile := false,
-        Compile / sources := (Compile / sources).dependsOn(formatLocally(Compile)).value,
-        Test / sources    := (Test / sources).dependsOn(formatLocally(Test)).value
-    )
+    // In CI, skip overriding `sources` altogether so the build pays zero overhead across
+    // 332 subprojects and keeps `sources` natively cached by sbt 2.
+    override def projectSettings: Seq[Setting[?]] =
+        if (sys.env.contains("CI")) Seq(scalafmtOnCompile := false)
+        else
+            Seq(
+                scalafmtOnCompile := false,
+                tagByModuleDir(Compile),
+                tagByModuleDir(Test),
+                Compile / sources := Def.uncached((Compile / sources).dependsOn(Compile / scalafmt).value),
+                Test / sources    := Def.uncached((Test / sources).dependsOn(Test / scalafmt).value)
+            )
 
-    private def formatLocally(config: Configuration): Def.Initialize[Task[Unit]] = Def.taskDyn {
-        if (insideCI.value) Def.task(()) else Def.task((config / scalafmt).value)
+    private def tagByModuleDir(config: Configuration): Setting[Task[Unit]] =
+        Def.setting(
+            (config / scalafmt).scopedKey,
+            (config / scalafmt).zipWith(baseDirectory)((task, dir) => task.tag(dirTag(dir)))
+        )
+
+    private val platformDirs = Set("jvm", "js", "native", "wasm")
+
+    private def dirTag(base: File): Tags.Tag = {
+        val root =
+            if (platformDirs.contains(base.getName.stripPrefix("."))) Option(base.getParentFile).getOrElse(base)
+            else base
+        Tags.Tag(DirTagPrefix + root.getCanonicalPath)
     }
 }

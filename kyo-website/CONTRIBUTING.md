@@ -710,7 +710,8 @@ The CLI is `WebsiteMain`, a `KyoApp` that drives `WebsiteGenerator.emit`
 `--content <dir>` (one `<tag>/` subdir per version), `--repo-root` (for assets),
 `--bundle-dir` (optional, `WebsiteMain.scala:12-26`). When `--bundle-dir` is absent
 the directory is discovered under
-`<repo-root>/kyo-website-bundle/js/target/scala-<version>/` (the `fullLinkJS` `-opt`
+`<repo-root>/target/out/sjs1/scala-<version>/kyo-website-bundle/` (falling back to
+`<repo-root>/kyo-website-bundle/js/target/scala-<version>/`, the `fullLinkJS` `-opt`
 output holding `main.js`), using sorted-deterministic discovery so a stale
 `-fastopt` directory never wins (`WebsiteMain.scala:14-17,128-130`). The repo root
 is found as the nearest ancestor directory holding a `build.sbt`, because under
@@ -752,7 +753,8 @@ Two traps when iterating locally:
 
 The render step omits `--bundle-dir` on purpose: when the flag is absent,
 `WebsiteMain` discovers the `fullLinkJS` output directory under
-`kyo-website-bundle/js/target/scala-<version>/` (the `-opt` sibling holding
+`target/out/sjs1/scala-<version>/kyo-website-bundle/` (or legacy
+`kyo-website-bundle/js/target/scala-<version>/`, the `-opt` sibling holding
 `main.js`). Nothing in the workflow writes the generated output back to the repo
 with git; the site ships only as the Pages artifact.
 

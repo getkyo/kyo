@@ -12,7 +12,7 @@ ThisBuild / version      := "0.1.0-SNAPSHOT"
 // @link). Keeping the C source under src/main/c/ (not resources/scala-native)
 // so Scala Native does NOT also compile it into the binary (which would
 // duplicate the `ne_add` symbols).
-lazy val buildNeLib = taskKey[File]("Compile ne_lib.c into libne_lib.{dylib,so,dll} and return its directory.")
+@transient lazy val buildNeLib = taskKey[File]("Compile ne_lib.c into libne_lib.{dylib,so,dll} and return its directory.")
 
 lazy val root = (project in file("."))
     .enablePlugins(KyoFfiPlugin, ScalaNativePlugin)
@@ -22,7 +22,12 @@ lazy val root = (project in file("."))
         // buildNeLib task (below) compiles the C source into a shared lib we point
         // the Scala Native linker at via nativeConfig.withLinkingOptions.
         ffiCSources  := Nil,
-        libraryDependencies += "io.getkyo" %%% "kyo-ffi" % sys.props("kyo.version"),
+        libraryDependencies += (
+            if (sbtVersion.value.startsWith("2."))
+                "io.getkyo" %% "kyo-ffi" % sys.props("kyo.version")
+            else
+                ("io.getkyo" % "kyo-ffi" % sys.props("kyo.version")).cross(CrossVersion.binaryWith("native0.5_", ""))
+        ),
         buildNeLib := {
             val log     = streams.value.log
             val cSrc    = baseDirectory.value / "src" / "main" / "c" / "ne_lib.c"

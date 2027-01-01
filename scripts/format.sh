@@ -111,7 +111,7 @@ run_format() {
 
     local before after
     [ "$check" = no ] || before=$(snapshot)
-    sbt "$(sbt_heap tool)" "${tasks[@]}" || {
+    sbt --server "$(sbt_heap tool)" "${tasks[@]}" || {
         echo "format.sh: sbt failed" >&2
         return 2
     }
@@ -141,6 +141,7 @@ self_test() {
     mkdir -p "$dir/bin" "$dir/repo"
     cat > "$dir/bin/sbt" <<'STUB'
 #!/usr/bin/env bash
+case "$1" in --server) shift ;; esac
 case "$1" in -J-Xmx*) printf '%s\n' "$1" >> "$FAKE_SBT_CALLS.heap"; shift ;; esac
 printf '%s\n' "$*" >> "$FAKE_SBT_CALLS"
 if [ -n "${FAKE_SBT_REWRITES:-}" ]; then

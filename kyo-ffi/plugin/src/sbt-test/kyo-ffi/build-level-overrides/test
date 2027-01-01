@@ -15,7 +15,7 @@
 # ffiCompile creates target/ffi before it invokes the compiler, so the directory existing proves
 # nothing. The named artifact is what only a successful compile produces.
 > writeArtifactName
-$ exec sh -c 'set -eu; want=$(cat target/artifact.txt); test -f "target/ffi/$want" || { echo "no target/ffi/$want" >&2; ls target/ffi >&2; exit 1; }'
+$ exec sh -c 'set -eu; want=$(cat target/artifact.txt); find target -path "*/ffi/*" -name "$want" -type f | grep -q . || { echo "no ffi/$want under target" >&2; find target -path "*/ffi/*" >&2; exit 1; }'
 
 # The empty append is the shape three of the four legs in the generated CI template use, and it
 # needs a base value just as much as a non-empty one does.

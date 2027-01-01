@@ -44,7 +44,7 @@ private[kyo] object TestClasspaths:
     lazy val kyoTasty: Seq[String] =
         all.filter { p =>
             matchesPath(p)(np =>
-                (np.contains("/kyo-tasty/jvm/target/") && np.endsWith("/classes")) ||
+                ((np.contains("/kyo-tasty/jvm/target/") || np.endsWith("/kyo-tasty/classes")) && np.endsWith("/classes")) ||
                     (np.contains("/kyo-tasty_3-") && np.endsWith(".jar"))
             )
         }
@@ -106,7 +106,7 @@ private[kyo] object TestClasspaths:
     lazy val kyoTastyFixtures: Seq[String] =
         all.filter { p =>
             matchesPath(p)(np =>
-                (np.contains("/kyo-tasty/fixtures") && np.endsWith("/classes")) ||
+                ((np.contains("/kyo-tasty/fixtures") || np.endsWith("/kyo-tasty-fixtures-internal/classes")) && np.endsWith("/classes")) ||
                     (np.contains("/kyo-tasty-fixtures-internal") && np.endsWith(".jar"))
             )
         }

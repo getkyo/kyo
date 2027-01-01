@@ -1,10 +1,10 @@
 ThisBuild / scalaVersion := sys.props("kyo.scalaVersion")
 ThisBuild / version      := "0.1.0-SNAPSHOT"
 
-lazy val checkBuildLevelDefaults = taskKey[Unit]("Fail unless every build-wide FFI key resolves at ThisBuild.")
-lazy val checkCFlags = taskKey[Unit]("Fail unless the ThisBuild ffiCFlags append reached this project intact.")
-lazy val checkTargetOsArch = taskKey[Unit]("Fail unless the ThisBuild ffiTargetOsArch value reached this project.")
-lazy val writeArtifactName = taskKey[Unit]("Write the artifact name ffiCompile is expected to produce.")
+@transient lazy val checkBuildLevelDefaults = taskKey[Unit]("Fail unless every build-wide FFI key resolves at ThisBuild.")
+@transient lazy val checkCFlags = taskKey[Unit]("Fail unless the ThisBuild ffiCFlags append reached this project intact.")
+@transient lazy val checkTargetOsArch = taskKey[Unit]("Fail unless the ThisBuild ffiTargetOsArch value reached this project.")
+@transient lazy val writeArtifactName = taskKey[Unit]("Write the artifact name ffiCompile is expected to produce.")
 
 lazy val root = (project in file("."))
     .enablePlugins(KyoFfiPlugin)
@@ -43,8 +43,9 @@ lazy val root = (project in file("."))
         writeArtifactName := {
             // The plugin's own spelling of the naming convention, so the shell side asserts against
             // what ffiCompile produces rather than re-deriving the host os, arch and extension.
-            IO.createDirectory(target.value)
-            IO.write(target.value / "artifact.txt", ffiArtifactName(ffiLibraryId.value, ffiHostOsArch))
+            val outDir = (ThisBuild / baseDirectory).value / "target"
+            IO.createDirectory(outDir)
+            IO.write(outDir / "artifact.txt", ffiArtifactName(ffiLibraryId.value, ffiHostOsArch))
         },
         checkCFlags := {
             val resolved = ffiCFlags.value

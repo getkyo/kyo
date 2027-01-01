@@ -1,7 +1,7 @@
 package kyo.test.sbt
 
-import sbt._
-import sbt.Keys._
+import sbt.*
+import sbt.Keys.*
 import scala.scalanative.sbtplugin.ScalaNativePlugin
 
 /** Auto-triggered companion that swaps the JVM framework for the Scala Native framework on any project where both [[KyoTestPlugin]] and

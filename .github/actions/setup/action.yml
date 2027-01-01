@@ -311,6 +311,17 @@ runs:
         distribution: microsoft
         java-version: '25'
 
+    - name: Set up sbt (Windows arm64)
+      if: ${{ inputs.os == 'windows-arm64' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        sbt_ver="$(sed -n 's/^sbt.version=//p' project/build.properties | tr -d '\r')"
+        . scripts/fetch-lib.sh
+        fetch_url "https://github.com/sbt/sbt/releases/download/v${sbt_ver}/sbt-${sbt_ver}.tgz" "$RUNNER_TEMP/sbt.tgz"
+        tar -xzf "$RUNNER_TEMP/sbt.tgz" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/sbt/bin" >> "$GITHUB_PATH"
+
     - name: Verify Coursier setup retries
       if: ${{ inputs.os != 'windows-arm64' }}
       shell: bash

@@ -120,6 +120,7 @@ if [ "${1:-}" = "--self-test" ]; then
     make_fake_sbt() {
         {
             printf '#!/usr/bin/env bash\n'
+            printf 'if [ "${1:-}" = "--server" ]; then printf "yes\\n" >> "%s.server"; shift; else printf "no\\n" >> "%s.server"; fi\n' "$CALLS" "$CALLS"
             printf 'printf "%%s\\n" "$*" >> "%s"\n' "$CALLS"
             printf 'printf "%%s\\n" "${JAVA_OPTS:-}" >> "%s"\n' "$HEAP"
             printf 'all="$*"\n'
@@ -275,35 +276,37 @@ if [ "${1:-}" = "--self-test" ]; then
     then record ok "the runner's memory clamps every process's heap"
     else record no "the runner's memory clamps every process's heap"; fi
 
-    # 5a. JS_TEST_BATCH turns the JS run phase into a plan, ordered batches, and the cross pass, each
-    # its own process.
+    # 5a. JS_TEST_BATCH reuses the compile-main selection for ordered batches, then runs the cross
+    # pass, avoiding an extra dry-run planning sbt boot.
     FAKE_PLAN="m1JS m2JS m3JS m4JS m5JS"
     run_runner_env 'exit 0' JS test JS_TEST_BATCH=2
-    if calls_count 9 \
-       && call_nth_has 5 "$H_TOOL testKyo --dry-run --plan-file " && call_nth_has 5 " --scala 3 --all JS" \
-       && call_nth_is 6 "$H_RUN testKyo --scala 3 --modules m1JS,m2JS JS" \
-       && call_nth_is 7 "$H_RUN testKyo --scala 3 --modules m3JS,m4JS JS" \
-       && call_nth_is 8 "$H_RUN testKyo --scala 3 --modules m5JS JS" \
-       && call_nth_is 9 "$H_RUN testKyo --cross --all JS" && exit_is 0
-    then record ok "JS_TEST_BATCH: plan, ordered batches, then the cross pass"
-    else record no "JS_TEST_BATCH: plan, ordered batches, then the cross pass"; fi
+    if calls_count 8 \
+       && call_nth_has 1 "$H_COMPILE testKyo --phase compile-main --scala 3 --all --plan-file " \
+       && calls_lack "testKyo --dry-run" \
+       && call_nth_is 5 "$H_RUN testKyo --scala 3 --modules m1JS,m2JS JS" \
+       && call_nth_is 6 "$H_RUN testKyo --scala 3 --modules m3JS,m4JS JS" \
+       && call_nth_is 7 "$H_RUN testKyo --scala 3 --modules m5JS JS" \
+       && call_nth_is 8 "$H_RUN testKyo --cross --all JS" && exit_is 0
+    then record ok "JS_TEST_BATCH: reuses compile-main plan for ordered batches, then cross pass"
+    else record no "JS_TEST_BATCH: reuses compile-main plan for ordered batches, then cross pass"; fi
 
     # 5b. WASM_TEST_BATCH batches a diff run the same way, with no --all anywhere; JS_TEST_BATCH does
     # not reach Wasm.
     FAKE_PLAN="m1Wasm m2Wasm m3Wasm"
     run_runner_env 'exit 0' Wasm testDiff WASM_TEST_BATCH=2 JS_TEST_BATCH=1
-    if calls_count 8 \
-       && call_nth_has 5 "testKyo --dry-run --plan-file " && call_nth_has 5 " --scala 3 Wasm" \
-       && call_nth_is 6 "$H_RUN testKyo --scala 3 --modules m1Wasm,m2Wasm Wasm" \
-       && call_nth_is 7 "$H_RUN testKyo --scala 3 --modules m3Wasm Wasm" \
-       && call_nth_is 8 "$H_RUN testKyo --cross Wasm" && calls_lack "--all" && exit_is 0
+    if calls_count 7 \
+       && call_nth_has 1 "$H_COMPILE testKyo --phase compile-main --scala 3 --plan-file " \
+       && calls_lack "testKyo --dry-run" \
+       && call_nth_is 5 "$H_RUN testKyo --scala 3 --modules m1Wasm,m2Wasm Wasm" \
+       && call_nth_is 6 "$H_RUN testKyo --scala 3 --modules m3Wasm Wasm" \
+       && call_nth_is 7 "$H_RUN testKyo --cross Wasm" && calls_lack "--all" && exit_is 0
     then record ok "WASM_TEST_BATCH batches a diff run; JS_TEST_BATCH does not reach Wasm"
     else record no "WASM_TEST_BATCH batches a diff run; JS_TEST_BATCH does not reach Wasm"; fi
 
     # 5c. A failed batch fails the run before any later batch or the cross pass.
     FAKE_PLAN="m1Wasm m2Wasm m3Wasm"
     run_runner_env 'if [[ "$*" == *"--modules m1Wasm"* ]]; then exit 1; fi; exit 0' Wasm test WASM_TEST_BATCH=1
-    if calls_count 6 && call_nth_is 6 "$H_RUN testKyo --scala 3 --modules m1Wasm Wasm" && exit_is 1
+    if calls_count 5 && call_nth_is 5 "$H_RUN testKyo --scala 3 --modules m1Wasm Wasm" && exit_is 1
     then record ok "a failed JS/Wasm batch stops the run before the next batch and the cross pass"
     else record no "a failed JS/Wasm batch stops the run before the next batch and the cross pass"; fi
 
@@ -834,13 +837,15 @@ echo "Tests: succeeded 100, failed 0"; echo "[testKyo] completed"; exit 0'
     if exit_is 2 && calls_count 0; then record ok "unknown action exits 2 before any sbt"
     else record no "unknown action exits 2 before any sbt"; fi
 
-    # 54. Every sbt the runner starts tolerates a failed boot socket and starts no server.
+    # 54. Every sbt the runner starts uses --server, tolerates a failed boot socket, and starts no server.
+    rm -f "$CALLS.server"
     run_runner JVM test "$PASS_BODY"
     if [ "$(wc -l < "$CALLS" | tr -d ' ')" -gt 0 ] \
+       && [ "$(grep -c '^yes$' "$CALLS.server")" -eq "$(wc -l < "$CALLS" | tr -d ' ')" ] \
        && [ "$(grep -cF -- '-Dsbt.ipcsocket.jni=true -Dsbt.server.forcestart=true -Dsbt.server.autostart=false' "$HEAP")" -eq "$(wc -l < "$CALLS" | tr -d ' ')" ] \
        && exit_is 0
-    then record ok "every sbt gets the boot socket and server switches"
-    else record no "every sbt gets the boot socket and server switches"; fi
+    then record ok "every sbt gets --server and the boot socket and server switches"
+    else record no "every sbt gets --server and the boot socket and server switches"; fi
 
     # 55-56: on a Linux runner the build leads a session of its own and its exit status survives the re-exec; a run
     # outside Actions stays in the caller's session. The fake sbt records the session it runs in. A host without
@@ -1079,7 +1084,7 @@ sbt_tee() {
     : > "$file"
     fatal_guard "$file" &
     guard=$!
-    sbt "$@" 2>&1 | tee "$file"
+    sbt --server "$@" 2>&1 | tee "$file"
     rc=${PIPESTATUS[0]}
     kill "$guard" 2> /dev/null
     wait "$guard" 2> /dev/null
@@ -1170,11 +1175,14 @@ compile_phase() {
 # pass writes it: the cross pass selects the Scala 2.x modules, whose tests start no container.
 FIXTURE_PLAN="${RUNNER_TEMP:-/tmp}/kyo-fixture-plan.$$"
 
-# The --plan-file flag for the primary compile-main pass of a run that tests; empty when the
-# action only compiles or links, or when CONTAINER_FIXTURES=0 (the self-test, or a local run that
-# provides its images itself).
+# The --plan-file flag for the primary compile-main pass of a run that tests; emitted when
+# container fixtures are enabled OR when JS/Wasm test batching will partition that selection
+# (reusing the compile-main selection avoids booting a separate dry-run sbt process to plan).
 fixture_plan_flag() {
-    [ "${CONTAINER_FIXTURES:-1}" = "0" ] && return 0
+    local size; size=$(run_test_batch_size)
+    if [ "${CONTAINER_FIXTURES:-1}" = "0" ] && { [ -z "$size" ] || [ "$size" = 0 ]; }; then
+        return 0
+    fi
     case "$ACTION" in
         test | testDiff) printf '%s' "--plan-file $FIXTURE_PLAN" ;;
     esac
@@ -1210,18 +1218,22 @@ run_phase_split() {
             compile_phase compile-main "$arg" || return $?
             compile_phase compile-test "$arg" || return $?
             provide_fixtures "$FIXTURE_PLAN"
-            rm -f "$FIXTURE_PLAN"
             local size; size=$(run_test_batch_size)
             if [ -z "$size" ] || [ "$size" = 0 ]; then
+                rm -f "$FIXTURE_PLAN"
                 sbt_run_resolve_retry "$(run_role)" "testKyo $arg $PLATFORM" || return $?
                 return 0
             fi
             trap native_cleanup EXIT
-            local plan_cmd; plan_cmd=$(native_cmd "testKyo --dry-run --plan-file $PLAN" '--scala 3' "$arg" "$PLATFORM")
-            log "planning $PLATFORM test modules: sbt $plan_cmd"
-            sbt_resolve_retry tool "$plan_cmd" || { log "$PLATFORM planning failed"; return 1; }
-            if [ ! -f "$PLAN" ]; then
-                log "$PLATFORM planning wrote no plan file ($PLAN)"; return 1
+            if [ -f "$FIXTURE_PLAN" ]; then
+                mv "$FIXTURE_PLAN" "$PLAN"
+            else
+                local plan_cmd; plan_cmd=$(native_cmd "testKyo --dry-run --plan-file $PLAN" '--scala 3' "$arg" "$PLATFORM")
+                log "planning $PLATFORM test modules: sbt $plan_cmd"
+                sbt_resolve_retry tool "$plan_cmd" || { log "$PLATFORM planning failed"; return 1; }
+                if [ ! -f "$PLAN" ]; then
+                    log "$PLATFORM planning wrote no plan file ($PLAN)"; return 1
+                fi
             fi
             log "plan: $(tr '\n' ' ' < "$PLAN")"
             local batch
@@ -1398,9 +1410,9 @@ run_watched() {
         log "attempt $attempt/$MAX_RETRIES $label: sbt ${cmd[*]}"
         : > "$LOG"; watchdog_killed=0
         if command -v setsid >/dev/null 2>&1; then
-            setsid sbt "${cmd[@]}" >> "$LOG" 2>&1 &
+            setsid sbt --server "${cmd[@]}" >> "$LOG" 2>&1 &
         else
-            sbt "${cmd[@]}" >> "$LOG" 2>&1 &
+            sbt --server "${cmd[@]}" >> "$LOG" 2>&1 &
         fi
         sbt_pid=$!
         fatal_guard "$LOG" & guard_pid=$!

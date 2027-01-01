@@ -101,16 +101,37 @@ private[website] object ServedSite:
     end repoRoot
 
     private def bundleDir(root: Path)(using Frame): Path < (Sync & Abort[FileSystemException]) =
-        val targetDir = root / "kyo-website-bundle" / "js" / "target"
+        val sbt2TargetDir   = root / "target" / "out" / "sjs1"
+        val legacyTargetDir = root / "kyo-website-bundle" / "js" / "target"
         Path.runReadOnly {
-            for
-                scalaDirs <- childDirsMatching(targetDir, _.startsWith("scala-"))
-                optDirs   <- Kyo.foreach(scalaDirs)(childDirsMatching(_, _.endsWith("-opt"))).map(_.flattenChunk)
-                flagged   <- Kyo.foreach(optDirs)(d => (d / "main.js").isRegularFile.map(_ -> d))
-                dir       <- flagged.collect { case (true, d) => d }.headMaybe match
-                    case Present(d) => d: Path < Abort[FileSystemException]
-                    case Absent     => Abort.fail(FileNotFoundException(targetDir / "scala-*" / "*-opt" / "main.js"))
-            yield dir
+            val fromSbt2 = sbt2TargetDir.isDirectory.flatMap {
+                case false => Absent: Maybe[Path] < (Sync & Abort[FileSystemException] & PathRead)
+                case true  =>
+                    for
+                        scalaDirs <- childDirsMatching(sbt2TargetDir, _.startsWith("scala-"))
+                        projDirs  <- Kyo.foreach(scalaDirs)(childDirsMatching(_, _ == "kyo-website-bundle")).map(_.flattenChunk)
+                        optDirs   <- Kyo.foreach(projDirs)(childDirsMatching(_, _.endsWith("-opt"))).map(_.flattenChunk)
+                        flagged   <- Kyo.foreach(optDirs)(d => (d / "main.js").isRegularFile.map(_ -> d))
+                    yield flagged.collect { case (true, d) => d }.headMaybe
+            }
+            val fromLegacy = legacyTargetDir.isDirectory.flatMap {
+                case false => Absent: Maybe[Path] < (Sync & Abort[FileSystemException] & PathRead)
+                case true  =>
+                    for
+                        scalaDirs <- childDirsMatching(legacyTargetDir, _.startsWith("scala-"))
+                        optDirs   <- Kyo.foreach(scalaDirs)(childDirsMatching(_, _.endsWith("-opt"))).map(_.flattenChunk)
+                        flagged   <- Kyo.foreach(optDirs)(d => (d / "main.js").isRegularFile.map(_ -> d))
+                    yield flagged.collect { case (true, d) => d }.headMaybe
+            }
+            fromSbt2.flatMap {
+                case Present(d) => d: Path < (Sync & Abort[FileSystemException] & PathRead)
+                case Absent     =>
+                    fromLegacy.flatMap {
+                        case Present(d) => d: Path < (Sync & Abort[FileSystemException] & PathRead)
+                        case Absent     =>
+                            Abort.fail(FileNotFoundException(sbt2TargetDir / "scala-*" / "kyo-website-bundle" / "*-opt" / "main.js"))
+                    }
+            }
         }
     end bundleDir
 

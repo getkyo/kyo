@@ -1,7 +1,8 @@
 package kyo.doctest.sbt
 
-import sbt._
-import sbt.Keys._
+import SbtCompat.*
+import sbt.*
+import sbt.Keys.*
 
 /** sbt plugin for kyo-doctest Markdown code block validation.
   *
@@ -106,32 +107,32 @@ object KyoDoctestPlugin extends AutoPlugin {
           * When an entry here contributes a `scala3-library_3-*.jar`, the plugin drops mismatched copies coming from
           * `Test / fullClasspath` so the fork sees exactly one scala3-library, matching the dotty driver inside this classpath.
           */
-        val doctestExtraClasspath: TaskKey[Seq[File]] = taskKey[Seq[File]](
+        @transient val doctestExtraClasspath: TaskKey[Seq[File]] = taskKey[Seq[File]](
             "Extra jars appended to the doctest fork's classpath (default: empty)."
         )
 
         /** Run validation; exit 1 on any block failure. Writes the cache. */
-        val doctest: TaskKey[Unit] = taskKey[Unit](
+        @transient val doctest: TaskKey[Unit] = taskKey[Unit](
             "Validate all scala code blocks in doctestSources. Exits 1 on any failure."
         )
 
         /** Run validation in a throwaway cache directory. Useful for CI configurations that want guaranteed cold runs. */
-        val doctestFresh: TaskKey[Unit] = taskKey[Unit](
+        @transient val doctestFresh: TaskKey[Unit] = taskKey[Unit](
             "Run doctest with a fresh throwaway cache directory."
         )
 
         /** Rewrite the scala blocks of doctestSources into the build's `.scalafmt.conf` style. Compiles nothing. */
-        val doctestFormat: TaskKey[Unit] = taskKey[Unit](
+        @transient val doctestFormat: TaskKey[Unit] = taskKey[Unit](
             "Rewrite the scala blocks in doctestSources into the build's .scalafmt.conf style, without compiling."
         )
 
         /** Empty the cache directory. The next doctest run will be fully cold. */
-        val doctestClean: TaskKey[Unit] = taskKey[Unit](
+        @transient val doctestClean: TaskKey[Unit] = taskKey[Unit](
             "Empty the doctest cache directory."
         )
     }
 
-    import autoImport._
+    import autoImport.*
 
     // Sub-directory names produced by sbt-crossproject for non-JVM platforms.
     // The doctest task forks a JVM and would crash on scala-native, scala-js, or
@@ -208,11 +209,11 @@ object KyoDoctestPlugin extends AutoPlugin {
                 base.filterNot(f => scala3LibPattern.findFirstIn(f.getName).isDefined && f.getName != keepName)
             case None => base
         }
-        keptBase ++ extra
+        (keptBase ++ extra).distinct
     }
 
     override lazy val projectSettings: Seq[Setting[?]] = Seq(
-        doctestExtraClasspath := Seq.empty,
+        doctestExtraClasspath := Def.uncached(Seq.empty),
         doctestSources        := {
             val base   = baseDirectory.value
             val direct = base / "README.md"
@@ -242,63 +243,69 @@ object KyoDoctestPlugin extends AutoPlugin {
         // Two projects can name one README, and a rewrite truncates the file before writing it, so a concurrent format could read it
         // half written. The doctest tag's build-wide limit of 1 serializes the rewrites; each takes milliseconds.
         doctestFormat := Def.task {
-            val log         = streams.value.log
-            val scalafmtCfg = (LocalRootProject / baseDirectory).value / ".scalafmt.conf"
-            val _           = Formatter.run(doctestSources.value, scalafmtCfg, log)
+            Def.uncached {
+                val log         = streams.value.log
+                val scalafmtCfg = (LocalRootProject / baseDirectory).value / ".scalafmt.conf"
+                val _           = Formatter.run(doctestSources.value, scalafmtCfg, log)
+            }
         }.tag(DoctestTag).value,
         doctest := Def.task {
-            val log         = streams.value.log
-            val sources     = doctestSources.value
-            val baseCp      = (Test / fullClasspath).value.files
-            val extraCp     = doctestExtraClasspath.value
-            val classpath   = reconcileClasspath(baseCp, extraCp)
-            val scalacOpts  = doctestScalacOptions.value
-            val cacheDir    = doctestCacheDir.value
-            val parallel    = doctestParallel.value
-            val predef      = doctestPredef.value
-            val freshDriver = doctestFreshDriver.value
-            val forkOpts    = doctestForkJavaOptions.value
-            // Formats the blocks in place before validating, so doc examples stay in the codebase's scalafmt style.
-            val _ = doctestFormat.value
-            Runner.run(
-                sources = sources,
-                classpath = classpath,
-                scalacOpts = scalacOpts,
-                cacheDir = cacheDir,
-                parallel = parallel,
-                predef = predef,
-                freshDriver = freshDriver,
-                forkJavaOptions = forkOpts,
-                writeCache = true,
-                log = log
-            )
+            Def.uncached {
+                val log         = streams.value.log
+                val sources     = doctestSources.value
+                val baseCp      = SbtCompat.classpathFiles(Test / fullClasspath).value
+                val extraCp     = doctestExtraClasspath.value
+                val classpath   = reconcileClasspath(baseCp, extraCp)
+                val scalacOpts  = doctestScalacOptions.value
+                val cacheDir    = doctestCacheDir.value
+                val parallel    = doctestParallel.value
+                val predef      = doctestPredef.value
+                val freshDriver = doctestFreshDriver.value
+                val forkOpts    = doctestForkJavaOptions.value
+                // Formats the blocks in place before validating, so doc examples stay in the codebase's scalafmt style.
+                val _ = doctestFormat.value
+                Runner.run(
+                    sources = sources,
+                    classpath = classpath,
+                    scalacOpts = scalacOpts,
+                    cacheDir = cacheDir,
+                    parallel = parallel,
+                    predef = predef,
+                    freshDriver = freshDriver,
+                    forkJavaOptions = forkOpts,
+                    writeCache = true,
+                    log = log
+                )
+            }
         }.tag(DoctestTag).value,
         doctestFresh := Def.task {
-            val log         = streams.value.log
-            val sources     = doctestSources.value
-            val baseCp      = (Test / fullClasspath).value.files
-            val extraCp     = doctestExtraClasspath.value
-            val classpath   = reconcileClasspath(baseCp, extraCp)
-            val scalacOpts  = doctestScalacOptions.value
-            val cacheDir    = doctestCacheDir.value
-            val parallel    = doctestParallel.value
-            val predef      = doctestPredef.value
-            val freshDriver = doctestFreshDriver.value
-            val forkOpts    = doctestForkJavaOptions.value
-            Runner.run(
-                sources = sources,
-                classpath = classpath,
-                scalacOpts = scalacOpts,
-                cacheDir = cacheDir,
-                parallel = parallel,
-                predef = predef,
-                freshDriver = freshDriver,
-                forkJavaOptions = forkOpts,
-                writeCache = false,
-                log = log
-            )
+            Def.uncached {
+                val log         = streams.value.log
+                val sources     = doctestSources.value
+                val baseCp      = SbtCompat.classpathFiles(Test / fullClasspath).value
+                val extraCp     = doctestExtraClasspath.value
+                val classpath   = reconcileClasspath(baseCp, extraCp)
+                val scalacOpts  = doctestScalacOptions.value
+                val cacheDir    = doctestCacheDir.value
+                val parallel    = doctestParallel.value
+                val predef      = doctestPredef.value
+                val freshDriver = doctestFreshDriver.value
+                val forkOpts    = doctestForkJavaOptions.value
+                Runner.run(
+                    sources = sources,
+                    classpath = classpath,
+                    scalacOpts = scalacOpts,
+                    cacheDir = cacheDir,
+                    parallel = parallel,
+                    predef = predef,
+                    freshDriver = freshDriver,
+                    forkJavaOptions = forkOpts,
+                    writeCache = false,
+                    log = log
+                )
+            }
         }.tag(DoctestTag).value,
-        doctestClean := {
+        doctestClean := Def.uncached {
             val log      = streams.value.log
             val cacheDir = doctestCacheDir.value
             if (cacheDir.exists()) {

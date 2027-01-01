@@ -2,7 +2,7 @@ package kyo.doctest.sbt
 
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files => NioFiles}
+import java.nio.file.Files as NioFiles
 import metaconfig.Configured
 import org.scalafmt.Formatted
 import org.scalafmt.Scalafmt

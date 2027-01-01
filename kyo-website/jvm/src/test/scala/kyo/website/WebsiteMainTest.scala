@@ -270,6 +270,24 @@ class WebsiteMainTest extends WebsiteTest:
         end for
     }
 
+    "discoverBundleDir finds the sbt 2 target/out/sjs1 bundle and skips non-directory scala-* entries" in {
+        Sync.defer {
+            val repoRoot  = Files.createTempDirectory("kyo-main-discover-sbt2")
+            val targetDir = repoRoot.resolve("target/out/sjs1")
+            java.nio.file.Files.createDirectories(targetDir)
+            java.nio.file.Files.writeString(targetDir.resolve("scala-3.x"), "not a directory")
+            val optDir = targetDir.resolve("scala-3.y/kyo-website-bundle/kyo-website-bundle-opt")
+            java.nio.file.Files.createDirectories(optDir)
+            java.nio.file.Files.writeString(optDir.resolve("main.js"), "// bundle")
+            repoRoot.toString
+        }.flatMap { repoRoot =>
+            WebsiteMain.parseBundleDir(Chunk.empty[String], repoRoot)
+        }.map { result =>
+            assert(result.endsWith("kyo-website-bundle-opt"), s"must select the -opt dir, got: $result")
+            assert(!result.contains("scala-3.x"), s"must not select the non-directory scala-3.x file, got: $result")
+        }
+    }
+
     /** Build a synthetic target/ tree containing:
       *   - a regular FILE named `scala-3.x` (must be silently skipped, not passed to `.list`)
       *   - a real directory `scala-3.y/kyo-website-bundle-opt/` holding `main.js`
@@ -306,7 +324,7 @@ class WebsiteMainTest extends WebsiteTest:
             Abort.run[WebsiteException](WebsiteMain.parseBundleDir(Chunk.empty[String], repoRoot.toString))
 
         def assertNotFound(result: Result[WebsiteException, String], repoRoot: java.nio.file.Path): Unit =
-            val expected = repoRoot.resolve("kyo-website-bundle").resolve("js").resolve("target")
+            val expected = repoRoot.resolve("target").resolve("out").resolve("sjs1")
             result match
                 case Result.Failure(WebsiteBundleNotFoundException(searched)) =>
                     // Compared as paths, not as strings: `searched` is a kyo Path, which renders with `/` everywhere, while a

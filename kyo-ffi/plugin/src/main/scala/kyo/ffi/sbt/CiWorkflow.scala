@@ -46,7 +46,7 @@ private[sbt] object CiWorkflow {
                |      - uses: actions/upload-artifact@v4
                |        with:
                |          name: $libraryId-$${{ matrix.target }}
-               |          path: target/ffi/**/*
+               |          path: target/**/ffi/**/*
                |""".stripMargin
         Files.write(out.toPath, yaml.getBytes(StandardCharsets.UTF_8))
     }

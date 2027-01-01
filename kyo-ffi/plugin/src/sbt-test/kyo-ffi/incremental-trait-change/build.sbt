@@ -16,7 +16,7 @@ lazy val root = (project in file("."))
         // method name is present, so it fails clearly even if a stale impl somehow still compiled.
         TaskKey[Unit]("assertImplHasIncTwo") := {
             val gen = (Compile / sourceManaged).value / "kyo-ffi"
-            val impl = (gen ** "TrivialBindingsImpl.scala").get.headOption
+            val impl = (gen ** "TrivialBindingsImpl.scala").get().headOption
                 .getOrElse(sys.error(s"no TrivialBindingsImpl.scala generated under $gen"))
             val body = IO.read(impl)
             if (!body.contains("incChange2"))
