@@ -1048,12 +1048,61 @@ object KyoFfiPlugin extends AutoPlugin {
         relDir: Seq[String],
         inBuildRelDir: Seq[String],
         targetOs: String
-    ): Seq[String] =
+    ): Seq[String] = {
+        val relPrefix                       = relDir.mkString("/") + "/"
+        val suffix                          = s"-$targetOs.flags"
+        def readDir(dir: File): Seq[String] =
+            if (dir.isDirectory) (dir * s"*$suffix").get().sortBy(_.getName).flatMap(IO.readLines(_))
+            else Seq.empty[String]
+        def readJar(jar: File): Seq[String] = {
+            val zf = new java.util.zip.ZipFile(jar)
+            try {
+                val matched = scala.collection.mutable.ArrayBuffer.empty[java.util.zip.ZipEntry]
+                val entries = zf.entries()
+                while (entries.hasMoreElements) {
+                    val e = entries.nextElement()
+                    if (!e.isDirectory && e.getName.startsWith(relPrefix) && e.getName.endsWith(suffix))
+                        matched += e
+                }
+                matched.sortBy(_.getName).flatMap { e =>
+                    val is = zf.getInputStream(e)
+                    try
+                        IO.readLines(
+                            new java.io.BufferedReader(
+                                new java.io.InputStreamReader(is, java.nio.charset.StandardCharsets.UTF_8)
+                            )
+                        )
+                    finally is.close()
+                }.toSeq
+            } finally zf.close()
+        }
         cp.flatMap { entry =>
-            val inBuild = inBuildRelDir.foldLeft(entry)(_ / _)
-            val dir     = if (inBuild.isDirectory) inBuild else relDir.foldLeft(entry)(_ / _)
-            if (dir.isDirectory) (dir * s"*-$targetOs.flags").get().flatMap(IO.readLines(_)) else Seq.empty[String]
+            if (entry.isDirectory) {
+                val inBuild = inBuildRelDir.foldLeft(entry)(_ / _)
+                val dir     = if (inBuild.isDirectory) inBuild else relDir.foldLeft(entry)(_ / _)
+                readDir(dir)
+            } else if (entry.isFile && entry.getName.endsWith(".jar")) {
+                // Under sbt 2 (`exportJars := true` by default), in-build project dependencies appear on the
+                // classpath as exported jars alongside their sibling `classes/` and `resource_managed/main/`
+                // directories. Those sibling directories hold the unfiltered in-build manifests (which
+                // `ffiPackageBinFlagsFilter` strips from the jar itself). Published jars in Coursier/Ivy
+                // have no such sibling directory and fall back to the portable manifests inside the jar.
+                val parent         = entry.getParentFile
+                val siblingInBuild =
+                    if (parent == null) None
+                    else
+                        Seq(parent / "classes", parent / "resource_managed" / "main")
+                            .map(base => inBuildRelDir.foldLeft(base)(_ / _))
+                            .find(_.isDirectory)
+                siblingInBuild match {
+                    case Some(dir) => readDir(dir)
+                    case None      => readJar(entry)
+                }
+            } else {
+                Seq.empty[String]
+            }
         }.map(_.trim).filter(_.nonEmpty).distinct
+    }
 
     // --- helpers (settings/task fragments) --------------------------------------
 
