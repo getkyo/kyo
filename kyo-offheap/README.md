@@ -2,7 +2,7 @@
 
 `Memory[A]` is a typed handle to an off-heap segment whose lifetime is governed by an `Arena`. You enter an `Arena.run` block, call `Memory.init[A](size)` to allocate, and read or write with `get`, `set`, `fill`, `fold`, `view`, or `copy`. Every operation is tracked in the effect row as `Arena`, so the type system enforces that allocation, access, and release all stay inside the same scope. When `Arena.run` exits, normally or on error, every segment allocated inside it is freed.
 
-Primitive element types (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`) are supported through a `Layout[A]` type class that pins down per-element byte size and the foreign-memory accessors. The API is inlined for performance and exposes a parallel `Memory.Unsafe[A]` surface (no `Arena` effect, requires `AllowUnsafe`) for hot loops. Allocation deliberately has no unsafe variant because arena tracking is required for the cleanup guarantee. The same source compiles on JVM (Java's `java.lang.foreign`) and Scala Native (a `calloc`/`free`/`memcpy`-backed shim).
+Primitive element types (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`) are supported through a `Layout[A]` type class that pins down per-element byte size and the foreign-memory accessors. The API is inlined for performance and exposes a parallel `Memory.Unsafe[A]` surface (no `Arena` effect, requires `AllowUnsafe`) for hot loops. Allocation deliberately has no unsafe variant because arena tracking is required for the cleanup guarantee. The same source compiles on JVM (backed by Java's `java.lang.foreign`) and Scala Native (backed by `calloc`, `free` and `memmove`).
 
 The pattern is always the same: enter `Arena.run`, allocate with `Memory.init`, read and write by element index, exit. The segment is freed when the block exits:
 
@@ -31,7 +31,7 @@ Every off-heap operation lives inside `Arena.run`. The arena is the lifetime; th
 
 ### `Arena.run`: opens and closes the scope
 
-`Arena.run` opens a fresh shared `java.lang.foreign.Arena`, runs the body, and frees every segment allocated against it when the body completes. The discharge removes `Arena` from the effect row:
+`Arena.run` opens a fresh arena, runs the body, and frees every segment allocated against it when the body completes. The discharge removes `Arena` from the effect row:
 
 ```scala
 import kyo.*
@@ -104,7 +104,7 @@ val pair: (Int, Int) < Sync =
     }
 ```
 
-A freshly initialized segment reads as zero in every slot. This holds on the current JVM and Native backings (Native allocates with `calloc`), but `init` does not contractually guarantee zeroed memory, so do not rely on it as a portable invariant. Use `fill` when you need a known initial value. Setting an out-of-range index raises an `IndexOutOfBoundsException` from the underlying `MemorySegment`.
+A freshly initialized segment reads as zero in every slot. This holds on the current JVM and Native backings (Native allocates with `calloc`), but `init` does not contractually guarantee zeroed memory, so do not rely on it as a portable invariant. Use `fill` when you need a known initial value. Reading or setting an out-of-range index, or taking a `view` or `copyTo` range past the end, raises an `IndexOutOfBoundsException` on both platforms.
 
 ### `fill`: bulk write
 
@@ -450,9 +450,9 @@ Every value (`readings`, `tail`) is allocated against the same arena and freed w
 
 `kyo-offheap` compiles for JVM and Scala Native from the same source under `shared/`. There is no JS target; off-heap memory is not part of the JS runtime model.
 
-- **JVM** uses `java.lang.foreign` directly. `Memory[A]` is an opaque alias for `java.lang.foreign.MemorySegment`; `Arena.run` opens a shared `java.lang.foreign.Arena`. Requires a JVM that exposes the foreign-function and memory API.
-- **Scala Native** uses a minimal `Arena`/`MemorySegment` shim under `kyo-offheap/native/` that wraps `calloc`/`free`/`memcpy`. `Arena.close` calls `free` on each tracked segment; allocating against an already-closed arena throws `IllegalStateException`.
+- **JVM** uses `java.lang.foreign`. `Arena.run` opens a shared `java.lang.foreign.Arena`, and each `Memory[A]` is a `java.lang.foreign.MemorySegment`. Requires a JVM that exposes the foreign-function and memory API.
+- **Scala Native** allocates with `calloc`, copies with `memmove` and frees every tracked allocation with `free` when the arena closes. It checks every access the way `java.lang.foreign` does.
 
-> **Caution:** On Scala Native, reads and writes against a segment whose arena has already closed are undefined behavior (segfault or silently corrupt data), not a managed panic. The cleanup invariant of `Arena.run` exists precisely to prevent this; do not let `Memory[A]` escape the scope.
+On both platforms an access outside a segment raises `IndexOutOfBoundsException`, and any use of a segment after its arena has closed raises `IllegalStateException`, which `Arena.run` surfaces as a panic. The cleanup invariant of `Arena.run` still holds: do not let `Memory[A]` escape the scope.
 
 The public API (`Memory`, `Memory.init`, `Memory.initWith`, the extension methods, `Memory.Unsafe`, and the `Layout` instances) is identical on both platforms.

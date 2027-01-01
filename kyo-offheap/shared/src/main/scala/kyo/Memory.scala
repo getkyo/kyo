@@ -1,6 +1,6 @@
 package kyo
 
-import java.lang.foreign.{Arena as JArena, *}
+import kyo.internal.OffHeap
 import scala.annotation.tailrec
 
 /** Memory provides a safe, effect-tracked interface for off-heap memory management.
@@ -28,7 +28,7 @@ import scala.annotation.tailrec
   * @tparam A
   *   The type of elements stored in this memory segment
   */
-opaque type Memory[A] = MemorySegment
+opaque type Memory[A] = OffHeap.Segment
 
 export Memory.Arena
 
@@ -59,7 +59,7 @@ object Memory:
       */
     def initWith[A: Layout as l](size: Int)[B, S](f: Memory[A] => B < S)(using Frame): B < (Arena & S) =
         Arena.use { arena =>
-            Sync.Unsafe.defer(f(arena.allocate(l.size * size)))
+            Sync.Unsafe.defer(f(OffHeap.allocate(arena, l.size * size)))
         }
 
     extension [A: Layout as l](self: Memory[A])
@@ -168,7 +168,7 @@ object Memory:
             Sync.Unsafe.defer(Unsafe.copyTo(self)(target, srcPos, targetPos, len))
 
         /** Returns the number of elements this memory segment can hold. */
-        def size: Long = self.byteSize / l.size
+        def size: Long = OffHeap.byteSize(self) / l.size
 
         /** Converts this Memory to an Unsafe instance for low-level operations. */
         def unsafe: Unsafe[A] = self
@@ -178,9 +178,9 @@ object Memory:
     opaque type Arena <: (Env[Arena.State] & Sync) = Env[Arena.State] & Sync
 
     object Arena:
-        opaque type State = JArena
+        opaque type State = OffHeap.Region
 
-        // State and JArena are the same type inside this scope, so a tag summoned here for either
+        // State and OffHeap.Region are the same type inside this scope, so a tag summoned here for either
         // cannot be derived: the macro refuses it. Derived by name, State's tag is the one the
         // effect carries everywhere outside, and it is passed explicitly below.
         private val stateTag: Tag[State] = Tag.derive[State]
@@ -194,18 +194,18 @@ object Memory:
           */
         def run[A, S](f: A < (Arena & S))(using Frame): A < (Sync & S) =
             Sync.defer {
-                val arena = JArena.ofShared()
-                Sync.ensure(Sync.defer(arena.close))(Env.runAll(TypeMap[State](arena)(using stateTag))(f))
+                val arena = OffHeap.open()
+                Sync.ensure(Sync.defer(OffHeap.close(arena)))(Env.runAll(TypeMap[State](arena)(using stateTag))(f))
             }
 
         given isolate: Isolate[Arena, Sync, Any] = Isolate.derive[Env[Arena.State] & Sync, Sync, Any]
 
-        private[kyo] def use[A, S](f: JArena => A < S)(using Frame): A < (S & Arena) =
+        private[kyo] def use[A, S](f: OffHeap.Region => A < S)(using Frame): A < (S & Arena) =
             Env.use[State](f)(using stateTag, summon[kyo.internal.NotIntersection[State]])
     end Arena
 
     /** WARNING: Low-level API meant for integrations, libraries, and performance-sensitive code. See AllowUnsafe for more details. */
-    opaque type Unsafe[A] = MemorySegment
+    opaque type Unsafe[A] = OffHeap.Segment
 
     /** WARNING: Low-level API meant for integrations, libraries, and performance-sensitive code. See AllowUnsafe for more details. */
     object Unsafe:
@@ -250,19 +250,19 @@ object Memory:
                     case Absent     => false
 
             def view(from: Int, len: Int)(using AllowUnsafe): Unsafe[A] =
-                self.asSlice(from * l.size, len * l.size)
+                OffHeap.slice(self, from * l.size, len * l.size)
 
             def copy(from: Int, len: Int)(using Frame): Unsafe[A] < Arena =
                 Arena.use { arena =>
-                    val newMem = arena.allocate(l.size * len)
-                    MemorySegment.copy(self, from * l.size, newMem, 0, len * l.size)
+                    val newMem = OffHeap.allocate(arena, l.size * len)
+                    OffHeap.copy(self, from * l.size, newMem, 0, len * l.size)
                     newMem
                 }
 
             def copyTo(target: Unsafe[A], srcPos: Int, targetPos: Int, len: Int)(using AllowUnsafe): Unit =
-                MemorySegment.copy(self, srcPos * l.size, target, targetPos * l.size, len * l.size)
+                OffHeap.copy(self, srcPos * l.size, target, targetPos * l.size, len * l.size)
 
-            def size: Long = self.byteSize / l.size
+            def size: Long = OffHeap.byteSize(self) / l.size
 
             def safe: Memory[A] = self
         end extension
@@ -277,54 +277,53 @@ object Memory:
 
     /** Provides Layout implementations for primitive types. */
     object Layout:
-        import ValueLayout.*
 
         given Layout[Byte] with
             inline def get(memory: Unsafe[Byte], offset: Long)(using AllowUnsafe): Byte =
-                memory.get(JAVA_BYTE, offset)
+                OffHeap.getByte(memory, offset)
             inline def set(memory: Unsafe[Byte], offset: Long, value: Byte)(using AllowUnsafe): Unit =
-                memory.set(JAVA_BYTE, offset, value)
-            def size = JAVA_BYTE.byteSize
+                OffHeap.setByte(memory, offset, value)
+            def size = 1L
         end given
 
         given Layout[Short] with
             inline def get(memory: Unsafe[Short], offset: Long)(using AllowUnsafe): Short =
-                memory.get(JAVA_SHORT, offset)
+                OffHeap.getShort(memory, offset)
             inline def set(memory: Unsafe[Short], offset: Long, value: Short)(using AllowUnsafe): Unit =
-                memory.set(JAVA_SHORT, offset, value)
-            def size = JAVA_SHORT.byteSize
+                OffHeap.setShort(memory, offset, value)
+            def size = 2L
         end given
 
         given Layout[Int] with
             inline def get(memory: Unsafe[Int], offset: Long)(using AllowUnsafe): Int =
-                memory.get(JAVA_INT, offset)
+                OffHeap.getInt(memory, offset)
             inline def set(memory: Unsafe[Int], offset: Long, value: Int)(using AllowUnsafe): Unit =
-                memory.set(JAVA_INT, offset, value)
-            def size = JAVA_INT.byteSize
+                OffHeap.setInt(memory, offset, value)
+            def size = 4L
         end given
 
         given Layout[Long] with
             inline def get(memory: Unsafe[Long], offset: Long)(using AllowUnsafe): Long =
-                memory.get(JAVA_LONG, offset)
+                OffHeap.getLong(memory, offset)
             inline def set(memory: Unsafe[Long], offset: Long, value: Long)(using AllowUnsafe): Unit =
-                memory.set(JAVA_LONG, offset, value)
-            def size = JAVA_LONG.byteSize
+                OffHeap.setLong(memory, offset, value)
+            def size = 8L
         end given
 
         given Layout[Float] with
             inline def get(memory: Unsafe[Float], offset: Long)(using AllowUnsafe): Float =
-                memory.get(JAVA_FLOAT, offset)
+                OffHeap.getFloat(memory, offset)
             inline def set(memory: Unsafe[Float], offset: Long, value: Float)(using AllowUnsafe): Unit =
-                memory.set(JAVA_FLOAT, offset, value)
-            def size = JAVA_FLOAT.byteSize
+                OffHeap.setFloat(memory, offset, value)
+            def size = 4L
         end given
 
         given Layout[Double] with
             inline def get(memory: Unsafe[Double], offset: Long)(using AllowUnsafe): Double =
-                memory.get(JAVA_DOUBLE, offset)
+                OffHeap.getDouble(memory, offset)
             inline def set(memory: Unsafe[Double], offset: Long, value: Double)(using AllowUnsafe): Unit =
-                memory.set(JAVA_DOUBLE, offset, value)
-            def size = JAVA_DOUBLE.byteSize
+                OffHeap.setDouble(memory, offset, value)
+            def size = 8L
         end given
     end Layout
 end Memory
