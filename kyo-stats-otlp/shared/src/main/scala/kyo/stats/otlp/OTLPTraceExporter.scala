@@ -106,8 +106,10 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
         // Present while the span is open, Absent once the first end() claims it.
         // Holding attributes and lifecycle in a single atomic guarantees only the first end() exports the span,
         // captures a consistent snapshot, and ignores any setAttributes call once ended.
-        // Attributes accumulate in call order; KeyValue.of normalizes them at export, so a later value for a name replaces an earlier one.
-        private val attributes = AtomicRef.Unsafe.init[Maybe[Attributes]](Present(initialAttributes))
+        // Keying by attribute name deduplicates repeated keys on write instead of growing a list.
+        private val attributes = AtomicRef.Unsafe.init[Maybe[Map[String, Attributes.Attribute]]](
+            Present(OTLPTraceExporter.mergeAttributes(Map.empty, initialAttributes))
+        )
 
         def setStatus(status: UnsafeTraceSpan.Status)(using AllowUnsafe): Unit =
             spanStatus = status
@@ -118,7 +120,8 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
                     val curr = attributes.get()
                     curr match
                         case Present(existing) =>
-                            if !attributes.compareAndSet(curr, Present(existing.add(a))) then
+                            val updated = OTLPTraceExporter.mergeAttributes(existing, a)
+                            if !attributes.compareAndSet(curr, Present(updated)) then
                                 loop()
                         case Absent => ()
                     end match
@@ -131,7 +134,7 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
                 case Present(attrs) => enqueue(now, attrs)
                 case Absent         => ()
 
-        private def enqueue(now: java.time.Instant, attrs: Attributes)(using AllowUnsafe): Unit =
+        private def enqueue(now: java.time.Instant, attrs: Map[String, Attributes.Attribute])(using AllowUnsafe): Unit =
             given Frame  = Frame.internal
             val endNanos = Instant.fromJava(now).toDuration.toNanos
             val status   = (spanStatus: UnsafeTraceSpan.Status) match
@@ -258,6 +261,12 @@ end OTLPTraceExporter
 
 object OTLPTraceExporter:
     private val hexDigits: Array[Char] = "0123456789abcdef".toCharArray
+
+    private def mergeAttributes(
+        existing: Map[String, Attributes.Attribute],
+        added: Attributes
+    ): Map[String, Attributes.Attribute] =
+        added.get.foldLeft(existing)((acc, attr) => acc.updated(attr.name, attr))
 
     /** Creates a new OTLP trace exporter with the given configuration. Initializes internal channels and starts background fibers. */
     def init(config: OTLPConfig)(using AllowUnsafe): OTLPTraceExporter =

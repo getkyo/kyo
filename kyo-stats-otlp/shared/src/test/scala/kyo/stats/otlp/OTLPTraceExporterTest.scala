@@ -299,6 +299,28 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
             }
         }
 
+        "deduplicates repeated updates to the same key" in {
+            exportOne { exporter =>
+                val span = exporter.startSpan(
+                    List("http"),
+                    "GET /stream",
+                    now(),
+                    attributes = Attributes.add("step", 0).add("step", 1)
+                )
+                var i = 2
+                while i <= 4000 do
+                    span.setAttributes(Attributes.add("step", i))
+                    i += 1
+                span.setAttributes(Attributes.add("step", "done").add("final", true))
+                span.end(now())
+            }.map { span =>
+                assert(span.attributes == Seq(
+                    KeyValue("final", AnyValue.boolean(true)),
+                    KeyValue("step", AnyValue.string("done"))
+                ))
+            }
+        }
+
         "is ignored after the span has ended" in {
             exportOne { exporter =>
                 val span = exporter.startSpan(List("http"), "GET /users", now(), attributes = Attributes.add("http.request.method", "GET"))
