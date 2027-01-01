@@ -23,22 +23,23 @@ class StandardClasspathFidelityTest extends kyo.test.Test[Any]:
     // classpath also carries kyo-tasty/kyo-data/fixtures, whose given count shifts with every kyo change; measured against scala-library
     // alone it only moves on a deliberate stdlib bump (where re-pinning re-validates the decoder). The leaves below still use the full corpus.
     // The pin records the version it was validated against, so a bump fails here until the count is re-checked, even when it is unchanged.
-    private val pinnedScalaLibrary = "scala-library-3.9.0.jar"
-    private val pinnedGivenCount   = 409
+    private val pinnedScalaLibraryVersion = "3.9.0"
+    private val pinnedGivenCount          = 409
 
     "given-instance count on scala-library matches the count pinned for its version" in {
-        val jar = java.nio.file.Paths.get(TestClasspaths.scala3LibraryJar).getFileName.toString
+        val jarPath = TestClasspaths.scala3LibraryJar
+        val version = TestClasspaths.jarImplementationVersion(jarPath)
         assert(
-            jar == pinnedScalaLibrary,
-            s"the given-instance count is pinned for $pinnedScalaLibrary but the classpath carries $jar: re-check the count against " +
-                "the new scala-library and re-pin both values"
+            version == pinnedScalaLibraryVersion,
+            s"the given-instance count is pinned for scala-library $pinnedScalaLibraryVersion but $jarPath carries $version: " +
+                "re-check the count against the new scala-library and re-pin both values"
         )
         TestClasspaths.withClasspath(TestClasspaths.scalaLibrary)(Tasty.classpath).map { classpath =>
             val count = classpath.symbols.count(_.isGiven)
             assert(
                 count == pinnedGivenCount,
-                s"Expected exactly $pinnedGivenCount given instances in $pinnedScalaLibrary; found $count: the decoder's given " +
-                    "enumeration regressed."
+                s"Expected exactly $pinnedGivenCount given instances in scala-library $pinnedScalaLibraryVersion; found $count: " +
+                    "the decoder's given enumeration regressed."
             )
             succeed
         }

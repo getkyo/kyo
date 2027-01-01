@@ -152,9 +152,15 @@ lazy val release17 = Seq(
 )
 
 lazy val `kyo-settings` = Seq(
-    fork               := true,
-    scalaVersion       := scala39Version,
-    crossScalaVersions := List(scala39Version),
+    fork := true,
+    // sbt 2's ForkTests passes the full classpath on the child JVM's -classpath (and therefore in
+    // `java.class.path`) only under `ClassLoaderLayeringStrategy.Raw`. Under the default
+    // `ScalaLibrary` strategy, sbt launches WorkerMain with only worker/test-interface jars on
+    // -classpath and loads project/test jars in a child URLClassLoader, breaking tests and fixtures
+    // that spawn child JVMs with `-cp java.class.path` or inspect `java.class.path` directly.
+    Test / classLoaderLayeringStrategy := ClassLoaderLayeringStrategy.Raw,
+    scalaVersion                       := scala39Version,
+    crossScalaVersions                 := List(scala39Version),
     scalacOptions ++= scalacOptionTokens(compilerOptions).value,
     // Re-check every macro expansion against the compiler's tree invariants. The macros kyo does ship sit
     // where most programs land (Tag, Frame, Schema derivation, Sql `.run`, `assert`) and read trees that
@@ -3074,10 +3080,18 @@ lazy val `kyo-net` =
                 log.info(s"[kyo-net native-guard] passed (${stateFiles.map(_.getName).mkString(", ")}).")
             },
             Compile / packageBin := Def.uncached((Compile / packageBin).dependsOn(kyoNetNativeClassifierGuard).value),
-            // P2b (DECISION-P2b-classifier.md Decisions 1-3): the MAIN jar carries NO natives (pure-JVM NIO floor).
-            // The natives ship in per-os-arch classifier jars sliced from the META-INF/native/<os-arch> resource tree:
-            // the transport-native family (kyonet_posix_uring, classifier `<os-arch>`) and the vendored-BoringSSL family
-            // (kyonet_boringssl, classifier `<os-arch>-boringssl`), plus an all-natives aggregator (classifier `all-natives`).
+            // P2b (DECISION-P2b-classifier.md Decisions 1-3): the published MAIN jar (`packageBin`) carries NO
+            // natives (pure-JVM NIO floor). The natives ship in per-os-arch classifier jars sliced from the
+            // META-INF/native/<os-arch> resource tree: the transport-native family (kyonet_posix_uring,
+            // classifier `<os-arch>`) and the vendored-BoringSSL family (kyonet_boringssl, classifier
+            // `<os-arch>-boringssl`), plus an all-natives aggregator (classifier `all-natives`).
+            // In sbt 2, in-repo test and downstream classpaths consume `packageInternal`, whose mappings
+            // default to `packageBin / mappings`; keep `packageInternal / mappings` unstripped so in-repo
+            // tests and downstream modules still load the compiled native shims (matching sbt 1's
+            // `exportJars := false` classpath behavior).
+            inConfig(Compile)(Seq(
+                packageInternal / mappings := Def.uncached(Defaults.packageBinMappings.value)
+            )),
             Compile / packageBin / mappings := Def.uncached((Compile / packageBin / mappings).value.filterNot {
                 case (_, path) => path.startsWith("META-INF/native/")
             }),

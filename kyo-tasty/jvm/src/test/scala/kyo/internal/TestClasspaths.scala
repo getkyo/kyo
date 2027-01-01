@@ -45,7 +45,7 @@ private[kyo] object TestClasspaths:
         all.filter { p =>
             matchesPath(p)(np =>
                 ((np.contains("/kyo-tasty/jvm/target/") || np.endsWith("/kyo-tasty/classes")) && np.endsWith("/classes")) ||
-                    (np.contains("/kyo-tasty_3-") && np.endsWith(".jar"))
+                    ((np.endsWith("/kyo-tasty_3.jar") || np.contains("/kyo-tasty_3-")) && np.endsWith(".jar") && !np.endsWith("-tests.jar"))
             )
         }
 
@@ -57,21 +57,24 @@ private[kyo] object TestClasspaths:
         all.filter { p =>
             matchesPath(p)(np =>
                 (np.contains("/kyo-data") && np.endsWith("/classes")) ||
-                    (np.contains("/kyo-data") && np.endsWith(".jar"))
+                    (np.contains("/kyo-data") && np.endsWith(".jar") && !np.endsWith("-tests.jar"))
             )
         }
 
     /** Subset: the scala-library jar that contains `.tasty` files.
       *
-      * In Scala 3.x the jar is named `scala-library-3.N.N.jar` or `scala-library_3-N.N.N.jar` (sbt naming convention varies by version).
+      * In Scala 3.x the jar is named `scala-library-3.N.N.jar`, `scala-library_3-N.N.N.jar`, or
+      * `.../scala-3.N.N/lib/scala-library.jar` (sbt 2 boot layout).
       */
     lazy val scalaLibrary: Seq[String] =
         sys.props
             .getOrElse("java.class.path", "")
             .split(File.pathSeparator)
             .find { p =>
+                val np   = p.replace('\\', '/')
                 val name = Paths.get(p).getFileName.toString
-                (name.startsWith("scala-library-3") || name.startsWith("scala-library_3")) && name.endsWith(".jar")
+                ((name.startsWith("scala-library-3") || name.startsWith("scala-library_3")) && name.endsWith(".jar")) ||
+                (name == "scala-library.jar" && np.contains("/scala-3."))
             }
             .toSeq
 
@@ -84,6 +87,26 @@ private[kyo] object TestClasspaths:
             )
         )
 
+    /** Reads `Implementation-Version` from a jar's manifest, falling back to `library.properties` `version.number`. */
+    def jarImplementationVersion(jarPath: String): String =
+        val jar = new java.util.jar.JarFile(jarPath)
+        try
+            Option(jar.getManifest)
+                .flatMap(m => Option(m.getMainAttributes.getValue("Implementation-Version")))
+                .orElse {
+                    Option(jar.getEntry("library.properties")).flatMap { entry =>
+                        val props = new java.util.Properties()
+                        val in    = jar.getInputStream(entry)
+                        try props.load(in)
+                        finally in.close()
+                        Option(props.getProperty("version.number"))
+                    }
+                }
+                .getOrElse(throw new RuntimeException(s"No Implementation-Version or library.properties in $jarPath"))
+        finally jar.close()
+        end try
+    end jarImplementationVersion
+
     /** Subset: kyo-core compiled classes directory, when available on the test classpath.
       *
       * kyo-core is a transitive dependency of kyo-tasty that uses context functions (`?=>`) internally (AllowUnsafe ?=>, Safepoint ?=>).
@@ -93,7 +116,7 @@ private[kyo] object TestClasspaths:
         all.filter { p =>
             matchesPath(p)(np =>
                 (np.contains("/kyo-core") && np.endsWith("/classes")) ||
-                    (np.contains("/kyo-core") && np.endsWith(".jar"))
+                    (np.contains("/kyo-core") && np.endsWith(".jar") && !np.endsWith("-tests.jar"))
             )
         }
 
@@ -107,7 +130,7 @@ private[kyo] object TestClasspaths:
         all.filter { p =>
             matchesPath(p)(np =>
                 ((np.contains("/kyo-tasty/fixtures") || np.endsWith("/kyo-tasty-fixtures-internal/classes")) && np.endsWith("/classes")) ||
-                    (np.contains("/kyo-tasty-fixtures-internal") && np.endsWith(".jar"))
+                    (np.contains("/kyo-tasty-fixtures-internal") && np.endsWith(".jar") && !np.endsWith("-tests.jar"))
             )
         }
 

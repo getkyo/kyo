@@ -11,13 +11,9 @@ class DefaultsParserTest extends kyo.test.Test[Any]:
 
     private val dummyFile: kyo.Path = kyo.Path("test.md")
 
-    // Helper: load a fixture file as a kyo.Path.
-    // getResource returns a java.net.URL; we convert to a filesystem path via URI.getPath.
-    private def fixturePath(name: String)(using kyo.test.AssertScope): kyo.Path =
-        val url = getClass.getResource(s"/parser-fixtures/$name")
-        assert(url != null, s"fixture file not found: $name")
-        kyo.Path(url.toURI.getPath)
-    end fixturePath
+    // Helper: load a fixture file as a kyo.Path (supports both exploded directories and test jars).
+    private def fixturePath(name: String): kyo.Path =
+        TestFixtures.resourcePath(s"parser-fixtures/$name", getClass.getClassLoader)
 
     "per-README defaults block applies expect=runs and scope=inherited to subsequent blocks" in {
         val path = fixturePath("09-per-readme-defaults.md")
