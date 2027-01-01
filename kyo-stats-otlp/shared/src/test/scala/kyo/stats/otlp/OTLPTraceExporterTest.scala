@@ -309,6 +309,127 @@ class OTLPTraceExporterTest extends kyo.test.Test[Any]:
             }
         }
 
+        "does not export attributes set after a concurrent end" in {
+            val count = 2000
+            Clock.withTimeControl { control =>
+                for
+                    traceCh <- Channel.init[ExportTraceRequest](count)
+                    traceHandler = mkTraceRoute.handler { req =>
+                        traceCh.put(req.fields.body).andThen {
+                            HttpResponse.ok.addField("body", ExportTraceResponse())
+                        }
+                    }
+                    (_, metricHandler) = defaultHandlers
+                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
+                    config   = exporterTestConfig(server.port, queueSize = count + 16, batchSize = 200)
+                    exporter = OTLPTraceExporter.init(config)
+                    _ <- control.advance(100.millis)
+                    created = Chunk.tabulate(count)(i =>
+                        exporter.startSpan(List("http"), s"race-$i", now(), attributes = Attributes.add("initial", i))
+                    )
+                    endTime = now()
+                    late    = Attributes.add("after_end", true)
+                    ready <- Latch.init(2)
+                    go    <- Latch.init(1)
+                    runWorker = ready.release.andThen(go.await).andThen {
+                        Sync.defer {
+                            var i = 0
+                            while i < count do
+                                val span = created(i)
+                                span.end(endTime)
+                                span.setAttributes(late)
+                                i += 1
+                            end while
+                        }
+                    }
+                    f1    <- Fiber.init(runWorker)
+                    f2    <- Fiber.init(runWorker)
+                    _     <- ready.await
+                    _     <- go.release
+                    _     <- f1.get
+                    _     <- f2.get
+                    _     <- exporter.flush(config)
+                    spans <- Loop[Chunk[OTLPSpan], Chunk[OTLPSpan], Async & Abort[Closed]](Chunk.empty) { acc =>
+                        if acc.size >= count then Loop.done(acc)
+                        else
+                            traceCh.take.map { req =>
+                                val batch = req.resourceSpans.head.scopeSpans.head.spans
+                                Loop.continue(acc.concat(Chunk.from(batch)))
+                            }
+                    }
+                yield
+                    assert(spans.size == count, s"Expected $count exported spans, got ${spans.size}")
+                    val leaked = spans.filter(_.attributes.exists(_.key == "after_end"))
+                    assert(
+                        leaked.isEmpty,
+                        s"Expected no span to export post-end attributes, but ${leaked.size} of $count did"
+                    )
+                    assert(
+                        spans.forall(s => s.attributes == Seq(KeyValue("initial", AnyValue.int(s.name.stripPrefix("race-").toLong)))),
+                        "Expected every span to keep only its initial attribute"
+                    )
+            }
+        }
+
+        "preserves concurrent updates before end" in {
+            val count = 200
+            Clock.withTimeControl { control =>
+                for
+                    traceCh <- Channel.init[ExportTraceRequest](count)
+                    traceHandler = mkTraceRoute.handler { req =>
+                        traceCh.put(req.fields.body).andThen {
+                            HttpResponse.ok.addField("body", ExportTraceResponse())
+                        }
+                    }
+                    (_, metricHandler) = defaultHandlers
+                    server <- HttpServer.init(0, "127.0.0.1")(traceHandler, metricHandler)
+                    config   = exporterTestConfig(server.port, queueSize = count + 16, batchSize = 50)
+                    exporter = OTLPTraceExporter.init(config)
+                    _ <- control.advance(100.millis)
+                    created = Chunk.tabulate(count)(i =>
+                        exporter.startSpan(List("http"), s"concurrent-$i", now())
+                    )
+                    attrA = Attributes.add("a", 1)
+                    attrB = Attributes.add("b", 2)
+                    ready <- Latch.init(2)
+                    go    <- Latch.init(1)
+                    writeAll = (attr: Attributes) =>
+                        ready.release.andThen(go.await).andThen {
+                            Sync.defer {
+                                var i = 0
+                                while i < count do
+                                    created(i).setAttributes(attr)
+                                    i += 1
+                                end while
+                            }
+                        }
+                    f1 <- Fiber.init(writeAll(attrA))
+                    f2 <- Fiber.init(writeAll(attrB))
+                    _  <- ready.await
+                    _  <- go.release
+                    _  <- f1.get
+                    _  <- f2.get
+                    endTime = now()
+                    _       = created.foreach(_.end(endTime))
+                    _     <- exporter.flush(config)
+                    spans <- Loop[Chunk[OTLPSpan], Chunk[OTLPSpan], Async & Abort[Closed]](Chunk.empty) { acc =>
+                        if acc.size >= count then Loop.done(acc)
+                        else
+                            traceCh.take.map { req =>
+                                val batch = req.resourceSpans.head.scopeSpans.head.spans
+                                Loop.continue(acc.concat(Chunk.from(batch)))
+                            }
+                    }
+                yield
+                    val expected = Seq(KeyValue("a", AnyValue.int(1)), KeyValue("b", AnyValue.int(2)))
+                    assert(spans.size == count, s"Expected $count exported spans, got ${spans.size}")
+                    assert(
+                        spans.forall(_.attributes == expected),
+                        s"Expected every span to export both concurrent attributes"
+                    )
+            }
+        }
+
         "reaches the exported span through TraceSpan.current" in {
             Clock.withTimeControl { control =>
                 for

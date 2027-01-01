@@ -6,6 +6,7 @@ import kyo.stats.*
 import kyo.stats.Attributes
 import kyo.stats.internal.TraceExporter
 import kyo.stats.internal.UnsafeTraceSpan
+import scala.annotation.tailrec
 
 /** Trace exporter that buffers completed spans and flushes them to an OTLP collector over HTTP/JSON.
   *
@@ -102,24 +103,35 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
     ) extends UnsafeTraceSpan with UnsafeTraceSpan.Propagatable:
         private val events                                       = new ConcurrentLinkedQueue[SpanEvent]()
         @volatile private var spanStatus: UnsafeTraceSpan.Status = UnsafeTraceSpan.Status.Unset
+        // Present while the span is open, Absent once the first end() claims it.
+        // Holding attributes and lifecycle in a single atomic guarantees only the first end() exports the span,
+        // captures a consistent snapshot, and ignores any setAttributes call once ended.
         // Attributes accumulate in call order; KeyValue.of normalizes them at export, so a later value for a name replaces an earlier one.
-        // end() exports a snapshot, so a call after it changes nothing that is exported.
-        private val attributes = AtomicRef.Unsafe.init(initialAttributes)
-        // Only the first end() exports the span, as in OpenTelemetry; a later call would enqueue a duplicate.
-        private val ended = AtomicBoolean.Unsafe.init
+        private val attributes = AtomicRef.Unsafe.init[Maybe[Attributes]](Present(initialAttributes))
 
         def setStatus(status: UnsafeTraceSpan.Status)(using AllowUnsafe): Unit =
             spanStatus = status
 
         override def setAttributes(a: Attributes)(using AllowUnsafe): Unit =
             if a.get.nonEmpty then
-                discard(attributes.updateAndGet(_.add(a)))
+                @tailrec def loop(): Unit =
+                    val curr = attributes.get()
+                    curr match
+                        case Present(existing) =>
+                            if !attributes.compareAndSet(curr, Present(existing.add(a))) then
+                                loop()
+                        case Absent => ()
+                    end match
+                end loop
+                loop()
 
         // UnsafeTraceSpan (kyo-stats-registry) can't have Frame
         def end(now: java.time.Instant)(using AllowUnsafe): Unit =
-            if ended.compareAndSet(false, true) then enqueue(now)
+            attributes.getAndSet(Absent) match
+                case Present(attrs) => enqueue(now, attrs)
+                case Absent         => ()
 
-        private def enqueue(now: java.time.Instant)(using AllowUnsafe): Unit =
+        private def enqueue(now: java.time.Instant, attrs: Attributes)(using AllowUnsafe): Unit =
             given Frame  = Frame.internal
             val endNanos = Instant.fromJava(now).toDuration.toNanos
             val status   = (spanStatus: UnsafeTraceSpan.Status) match
@@ -134,7 +146,7 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
                 kind = OTLPModel.SpanKindInternal,
                 startTimeUnixNano = startNanos.toString,
                 endTimeUnixNano = endNanos.toString,
-                attributes = KeyValue.of(attributes.get()),
+                attributes = KeyValue.of(attrs),
                 events = drainEvents(),
                 status = status
             )
@@ -158,7 +170,6 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
         end event
 
         private def drainEvents(): Seq[SpanEvent] =
-            import scala.annotation.tailrec
             val buf                   = ChunkBuilder.init[SpanEvent]
             @tailrec def loop(): Unit =
                 val item = events.poll()
@@ -233,7 +244,7 @@ class OTLPTraceExporter private (val config: OTLPConfig)(using AllowUnsafe) exte
         val buf = new Array[Byte](bytes)
         java.util.concurrent.ThreadLocalRandom.current().nextBytes(buf)
         val out = new Array[Char](bytes * 2)
-        @scala.annotation.tailrec
+        @tailrec
         def loop(i: Int): Unit =
             if i < bytes then
                 val b = buf(i) & 0xff
