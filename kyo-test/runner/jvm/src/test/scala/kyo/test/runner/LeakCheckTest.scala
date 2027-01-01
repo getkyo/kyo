@@ -611,4 +611,28 @@ class LeakCheckTest extends AnyFunSuite with NonImplicitAssertions:
         )
     }
 
+    test("isForkedMain recognizes sbt 1 ForkMain and sbt 2 WorkerMain/ForkTestMain and rejects main sbt JVM") {
+        // sbt 1 command and stack
+        assert(LeakCheck.isForkedMain(Maybe("sbt.ForkMain 127.0.0.1 54321"), Nil))
+        assert(LeakCheck.isForkedMain(Maybe.empty, Seq("sbt.ForkMain$Run", "sbt.ForkMain")))
+
+        // sbt 2 command (IPC, TCP, stdio) and stack
+        assert(LeakCheck.isForkedMain(Maybe("sbt.internal.worker1.WorkerMain --ipc /tmp/sbt.sock"), Nil))
+        assert(LeakCheck.isForkedMain(Maybe("sbt.internal.worker1.WorkerMain --tcp 54321 --persistent_worker"), Nil))
+        assert(LeakCheck.isForkedMain(Maybe.empty, Seq("sbt.internal.worker1.ForkTestMain$Run", "sbt.internal.worker1.WorkerMain")))
+        assert(LeakCheck.isForkedMain(Maybe.empty, Seq("sbt.internal.worker1.ForkTestMain")))
+
+        // Negative cases: main sbt JVM, unknown runner, substring-only match
+        assert(!LeakCheck.isForkedMain(Maybe("xsbt.boot.Boot test"), Seq("sbt.xMain", "xsbt.boot.Boot")))
+        assert(!LeakCheck.isForkedMain(Maybe("com.example.WorkerMain"), Seq("com.example.WorkerMain")))
+        assert(!LeakCheck.isForkedMain(Maybe.empty, Nil))
+
+        // Live check when executed under a forked sbt test JVM
+        val cmd = Maybe(java.lang.System.getProperty("sun.java.command"))
+        if cmd.exists(c => c.startsWith("sbt.ForkMain") || c.startsWith("sbt.internal.worker1.WorkerMain")) then
+            assert(LeakCheck.isForked, s"expected LeakCheck.isForked to be true under forked sbt command: $cmd")
+        else succeed
+        end if
+    }
+
 end LeakCheckTest

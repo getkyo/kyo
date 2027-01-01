@@ -159,8 +159,15 @@ lazy val `kyo-settings` = Seq(
     // -classpath and loads project/test jars in a child URLClassLoader, breaking tests and fixtures
     // that spawn child JVMs with `-cp java.class.path` or inspect `java.class.path` directly.
     Test / classLoaderLayeringStrategy := ClassLoaderLayeringStrategy.Raw,
-    scalaVersion                       := scala39Version,
-    crossScalaVersions                 := List(scala39Version),
+    // sbt 2 flipped `testForkedParallel` default from false (sbt 1) to true, running multiple
+    // suites concurrently inside the same forked JVM. Kyo suites already run leaves in parallel
+    // inside kyo-test's LeafPool, while 80+ suites rely on `super.config.sequential` or mutate
+    // process-global state (System.setErr/setOut/setProperty, GuardRegistry) assuming one suite
+    // runs at a time per fork. Modules that explicitly opt into concurrent suites inside a fork
+    // (kyo-container, kyo-bench) still override this to true in their own settings.
+    Test / testForkedParallel := false,
+    scalaVersion              := scala39Version,
+    crossScalaVersions        := List(scala39Version),
     scalacOptions ++= scalacOptionTokens(compilerOptions).value,
     // Re-check every macro expansion against the compiler's tree invariants. The macros kyo does ship sit
     // where most programs land (Tag, Frame, Schema derivation, Sql `.run`, `assert`) and read trees that
