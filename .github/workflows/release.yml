@@ -113,7 +113,7 @@ jobs:
           # publish time by ffiPackagingCheck, which knows what each module requires; this step only
           # guarantees the producer did its job and produced the right kind of file.
           for f in natives-out/*; do
-            file "$f" | grep -qi 'Mach-O' || { echo "$f is not a Mach-O object" >&2; exit 1; }
+            grep -qi 'Mach-O' < <(file "$f") || { echo "$f is not a Mach-O object" >&2; exit 1; }
           done
           ls -l natives-out
       - uses: actions/upload-artifact@v7
@@ -255,7 +255,7 @@ jobs:
           # Per-module completeness is checked at publish time by ffiPackagingCheck, which knows what
           # each module requires; here we only prove the producer ran and emitted ELF objects.
           for f in natives-out/*; do
-            file "$f" | grep -qi 'ELF' || { echo "$f is not an ELF object" >&2; exit 1; }
+            grep -qi 'ELF' < <(file "$f") || { echo "$f is not an ELF object" >&2; exit 1; }
           done
           ls -l natives-out
           bash scripts/glibc-ceiling-check.sh natives-out/*
@@ -390,7 +390,7 @@ jobs:
           # Per-module completeness is checked at publish time by ffiPackagingCheck, which knows what
           # each module requires; here we only prove the producer ran and emitted ELF objects.
           for f in natives-out/*; do
-            file "$f" | grep -qi 'ELF' || { echo "$f is not an ELF object" >&2; exit 1; }
+            grep -qi 'ELF' < <(file "$f") || { echo "$f is not an ELF object" >&2; exit 1; }
           done
           ls -l natives-out
           bash scripts/glibc-ceiling-check.sh natives-out/*
@@ -501,10 +501,11 @@ jobs:
         run: |
           set -euo pipefail
           sbt_ver="$(sed -n 's/^sbt.version=//p' project/build.properties | tr -d '\r')"
+          tmp_unix="$(cygpath -u "$RUNNER_TEMP")"
           . scripts/fetch-lib.sh
-          fetch_url "https://github.com/sbt/sbt/releases/download/v${sbt_ver}/sbt-${sbt_ver}.tgz" "$RUNNER_TEMP/sbt.tgz"
-          tar -xzf "$RUNNER_TEMP/sbt.tgz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/sbt/bin" >> "$GITHUB_PATH"
+          fetch_url "https://github.com/sbt/sbt/releases/download/v${sbt_ver}/sbt-${sbt_ver}.tgz" "$tmp_unix/sbt.tgz"
+          tar -xzf "$tmp_unix/sbt.tgz" -C "$tmp_unix"
+          cygpath -w "$tmp_unix/sbt/bin" >> "$GITHUB_PATH"
       - uses: ./.github/actions/windows-native-setup
         with:
           os-arch: windows-aarch64
