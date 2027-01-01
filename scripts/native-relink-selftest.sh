@@ -169,10 +169,21 @@ STUB
     if exit_is 1 && out_has "did not rebuild"; then record ok "a skipped relink fails as vacuous"
     else record no "a skipped relink fails as vacuous"; fi
 
-    # 6. No .nir on the classpath is a setup error, distinct from a build failure.
+    # 6. No exported jar and no .nir on the classpath is a setup error, distinct from a build failure.
     make_fixture; make_sbt_stub 0 0 clean; rm -f "$SELFDIR/repo/$CLASSES_REL/kyo/Sample.nir"; run_harness
-    if exit_is 2 && links_run 1; then record ok "a classpath with no .nir exits 2"
-    else record no "a classpath with no .nir exits 2"; fi
+    if exit_is 2 && links_run 1; then record ok "a classpath with no jar or .nir exits 2"
+    else record no "a classpath with no jar or .nir exits 2"; fi
+
+    # 6b. Under sbt 2 exportJars, the exported jar is touched instead of classes/*.nir (skipping publish jars).
+    make_fixture; make_sbt_stub 0 0 clean
+    rm -f "$SELFDIR/repo/$CLASSES_REL/kyo/Sample.nir"
+    : > "$SELFDIR/repo/target/out/native0.5/scala-3.x/kyo-data/kyo-data_native0.5_3-1.0.0-SNAPSHOT.jar"
+    : > "$SELFDIR/repo/target/out/native0.5/scala-3.x/kyo-data/kyo-data_native0.5_3-sources.jar"
+    : > "$SELFDIR/repo/target/out/native0.5/scala-3.x/kyo-data/kyo-data_native0.5_3.jar"
+    run_harness
+    if exit_is 0 && links_run 2 && out_has "kyo-data_native0.5_3.jar"; then
+        record ok "sbt 2 exported jar invalidates build-checksum without loose .nir files"
+    else record no "sbt 2 exported jar invalidates build-checksum without loose .nir files"; fi
 
     # Linux must inspect the ELF stack after both real links; Darwin skips this check.
     make_fixture; make_sbt_stub 0 0 clean; echo Linux > "$SELFDIR/repo/os"; run_harness
@@ -199,7 +210,7 @@ STUB
 
     echo ""
     echo "Results: $PASS/$TOTAL passed, $FAIL failed"
-    [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 13 ]
+    [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ]
     exit $?
 fi
 
@@ -284,16 +295,34 @@ WORKDIR="$(resolve native-test)"
 assert_pruned "$WORKDIR" "first link"
 assert_non_executable_stack "first link"
 
-CLASSES="$(resolve classes)"
-[ -n "$CLASSES" ] || fail "no classes directory under target/out/native*/scala-*/$MODULE or $MODULE/native/target/scala-*" 2
-NIR="$(find "$CLASSES" -name '*.nir' -type f 2>/dev/null | head -n1)"
-[ -n "$NIR" ] || fail "no .nir on $MODULE's Native classpath, nothing to invalidate" 2
+# Find an entry on the module's Native Test classpath whose mtime Scala Native hashes into
+# `build-checksum`. Under sbt 2 (`exportJars := true` by default), `Test / fullClasspath` carries
+# the exported jar (`<module>_native*_<sv>.jar`) rather than loose `classes/*.nir`; under sbt 1
+# (or `exportJars := false`), it carries `classes/*.nir`. Prefer the exported jar when present
+# alongside `native-test`, falling back to a `.nir` under `classes/`.
+CP_ENTRY=""
+OUTDIR="$(dirname "$WORKDIR")"
+for jar in "$OUTDIR/${MODULE}"_native*.jar; do
+    [ -f "$jar" ] || continue
+    suffix="${jar#"$OUTDIR/${MODULE}_native"}"
+    case "$suffix" in
+        *-*) continue ;;
+    esac
+    CP_ENTRY="$jar"
+    break
+done
+if [ -z "$CP_ENTRY" ]; then
+    CLASSES="$(resolve classes)"
+    [ -n "$CLASSES" ] || fail "no classes directory or exported jar under target/out/native*/scala-*/$MODULE or $MODULE/native/target/scala-*" 2
+    CP_ENTRY="$(find "$CLASSES" -name '*.nir' -type f 2>/dev/null | head -n1)"
+fi
+[ -n "$CP_ENTRY" ] || fail "no exported jar or .nir on $MODULE's Native classpath, nothing to invalidate" 2
 
 # Bump one classpath mtime and nothing else. Scala Native's build-skip checksum covers classpath
 # mtimes, so this forces a real rebuild; the NIR bytes are untouched, so every compilation unit looks
 # unchanged to incremental codegen. That combination is what a CI relink hits and what #1821 broke.
-log "invalidating the build-skip checksum: touch ${NIR#"$ROOT"/}"
-touch "$NIR"
+log "invalidating the build-skip checksum: touch ${CP_ENTRY#"$ROOT"/}"
+touch "$CP_ENTRY"
 
 link "relink" || fail "relink of $PROJECT/Test/nativeLink after the intermediates drop (see issue #1821)"
 
