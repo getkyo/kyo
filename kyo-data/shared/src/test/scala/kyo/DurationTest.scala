@@ -170,6 +170,49 @@ class DurationTest extends kyo.test.Test[Any]:
             assert(Duration.parse("  1  second  ") == Result.succeed(1.second))
             assert(Duration.parse("5\tminutes") == Result.succeed(5.minutes))
         }
+
+        "5m parses as minutes" in {
+            assert(Duration.parse("5m") == Result.succeed(5.minutes))
+            assert(Duration.parse("5M") == Result.succeed(5.minutes))
+            assert(Duration.parse("5 m") == Result.succeed(5.minutes))
+            assert(Duration.parse("5min") == Result.succeed(5.minutes))
+            assert(Duration.parse("5micros") == Result.succeed(5.micros))
+            assert(Duration.parse("5ms") == Result.succeed(5.millis))
+            assert(Duration.parse("5mo") == Result.succeed(5.months))
+        }
+
+        "agrees with Flag.Reader across valid and invalid inputs" in {
+            val reader = summon[Flag.Reader[Duration]]
+            val inputs = List(
+                "0s",
+                "1ns",
+                "5micros",
+                "100ms",
+                "2s",
+                "5m",
+                "5min",
+                "5minutes",
+                "4h",
+                "3d",
+                "2w",
+                "5mo",
+                "6months",
+                "1y",
+                "infinity",
+                "INF",
+                "99999999999999999999999s",
+                "5xyz",
+                "invalid",
+                "0"
+            )
+            inputs.foreach { input =>
+                (Duration.parse(input), reader(input)) match
+                    case (Result.Success(parsed), Right(flag)) => assert(parsed == flag)
+                    case (Result.Failure(_), Left(_))          => ()
+                    case other                                 => fail(s"Duration.parse and Flag.Reader disagreed on '$input': $other")
+            }
+            ()
+        }
     }
 
     private val maxNanos = 1_000_000L
@@ -400,6 +443,7 @@ class DurationTest extends kyo.test.Test[Any]:
 
         "5mo parses as months (not minutes)" in {
             // "mo" should not accidentally match "minutes" via prefix
+            assert(reader("5mo") == Right(Duration.fromUnits(5, Duration.Units.Months)))
             assert(reader("5months") == Right(Duration.fromUnits(5, Duration.Units.Months)))
         }
 
