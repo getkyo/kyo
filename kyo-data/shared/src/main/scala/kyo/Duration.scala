@@ -21,6 +21,8 @@ object Duration:
 
     private val parsePattern = """(\d+)\s*([a-zA-Z]+)""".r
 
+    // Exact name before prefix: Micros precedes Minutes in Units.all, so a prefix-only
+    // lookup would match "m" against "micros" instead of Minutes' exact alias "m".
     private def parseUnit(unit: String): Maybe[Units] =
         Maybe.fromOption(
             Units.all.find(_.names.contains(unit))
