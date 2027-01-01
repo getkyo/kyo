@@ -34,7 +34,7 @@ final private[kyo] class Http1StreamContext(
     // Written by the fiber reading the body and read by the idle timer on its own carrier.
     @volatile private var _phase: Http1StreamContext.ReadPhase = Http1StreamContext.ReadPhase.HeadPending
     @volatile private var _bodyProgress: Long                  = 0L
-    @volatile private var _awaitingPeer: Boolean               = false
+    @volatile private var _awaitingPeer: () => Boolean         = Http1StreamContext.NotWaiting
     // Written by a body reader (a chunked decode fiber or a streamed Content-Length read) on its own carrier and read on the handler's
     // completion; the dispatch restarts the parser only once the full body has been received, and the atomic carries the write across
     // carriers.
@@ -50,7 +50,7 @@ final private[kyo] class Http1StreamContext(
         _leftover.set(Span.empty[Byte])
         _mustCloseConnection = false
         _announceClose = !req.isKeepAlive
-        _awaitingPeer = false
+        stopAwaitingPeer()
         _phase =
             if req.bodyBeyond(body.size) then Http1StreamContext.ReadPhase.BodyPending
             else Http1StreamContext.ReadPhase.Handling
@@ -80,21 +80,43 @@ final private[kyo] class Http1StreamContext(
 
     /** Counts the reads that brought body bytes off the connection; the idle timer compares it with the count at its arming. */
     def noteBodyProgress(): Unit =
-        _awaitingPeer = false
+        stopAwaitingPeer()
         _bodyProgress += 1
 
-    def bodyProgress: Long = _bodyProgress
+    // A resumed reader starts a new idle window even when the decoder has made no progress. This counter has a
+    // different writer from _bodyProgress, so a decoder read cannot overwrite a resumption.
+    @volatile private var _resumptions = 0L
+
+    def bodyProgress: Long = _bodyProgress + _resumptions
+
+    def awaitStreamedBody(): Unit =
+        _resumptions += 1
+        awaitPeer()
+
+    def beginRead(readers: AtomicInt)(using Frame): Unit < Sync =
+        // Unsafe: publish the new window before the timer can see the first suspended consumer.
+        Sync.Unsafe.defer {
+            if readers.unsafe.get() == 0 then _resumptions += 1
+            discard(readers.unsafe.incrementAndGet())
+        }
 
     /** Marks the body reader as about to suspend on the connection; cleared when the read returns or is interrupted. A reader parked
       * elsewhere (on its own output, on the handler) is not waiting for the peer, and the idle timer must not read its silence as the
       * peer's.
       */
-    def awaitPeer(): Unit = _awaitingPeer = true
+    def awaitPeer(): Unit = _awaitingPeer = Http1StreamContext.Waiting
 
     /** Clears the awaiting-peer mark once a body read finishes or is interrupted. */
-    def stopAwaitingPeer(): Unit = _awaitingPeer = false
+    def stopAwaitingPeer(): Unit = _awaitingPeer = Http1StreamContext.NotWaiting
 
-    def awaitingPeer: Boolean = _awaitingPeer
+    /** A chunk decoder can wait ahead of the handler. Its wait counts only while a consumer needs more bytes. */
+    def awaitPeerWhile(readers: AtomicInt): () => Unit =
+        // Unsafe: the timer samples demand across fibers. Interrupted takes can stay queued until the next put.
+        val waiting = () => readers.unsafe.get() > 0
+        () => _awaitingPeer = waiting
+    end awaitPeerWhile
+
+    def awaitingPeer: Boolean = _awaitingPeer()
 
     /** Returns the initial body bytes passed by the parser (e.g., chunk framing data for chunked requests, or partial body for
       * Content-Length requests). Consumes the span — subsequent calls return empty.
@@ -134,8 +156,13 @@ final private[kyo] class Http1StreamContext(
       * channel. Slow path: drains the inbound channel until contentLength bytes are accumulated. Any bytes beyond contentLength are
       * preserved as leftover for the next request.
       */
-    def readBody()(using Frame): Span[Byte] < (Async & Abort[Closed]) =
-        val contentLength = _request.contentLength
+    def readBody()(using Frame): Span[Byte] < (Async & Abort[Closed | HttpPayloadTooLargeException]) =
+        val length = _request.contentLength
+        if length > Int.MaxValue then Abort.fail(HttpPayloadTooLargeException(length.bytes, Int.MaxValue.bytes))
+        else readBuffered(length.toInt)
+    end readBody
+
+    private def readBuffered(contentLength: Int)(using Frame): Span[Byte] < (Async & Abort[Closed]) =
         if contentLength <= 0 then
             bodyComplete()
             Span.empty[Byte]
@@ -158,7 +185,7 @@ final private[kyo] class Http1StreamContext(
                 body
             }
         end if
-    end readBody
+    end readBuffered
 
     /** Accumulates bytes from the inbound channel until contentLength is reached. Uses channel.safe.take to suspend the Kyo fiber without
       * blocking OS threads.
@@ -279,6 +306,8 @@ final private[kyo] class Http1StreamContext(
 end Http1StreamContext
 
 private[kyo] object Http1StreamContext:
+    private val Waiting: () => Boolean         = () => true
+    private val NotWaiting: () => Boolean      = () => false
     val CRLF: Array[Byte]                      = "\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII)
     val LAST_CHUNK: Array[Byte]                = "0\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII)
     private val HttpVersionPrefix: Array[Byte] = "HTTP/1.1 ".getBytes(java.nio.charset.StandardCharsets.US_ASCII)

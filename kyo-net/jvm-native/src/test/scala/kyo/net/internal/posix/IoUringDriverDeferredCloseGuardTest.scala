@@ -35,7 +35,100 @@ class IoUringDriverDeferredCloseGuardTest extends Test:
 
     import AllowUnsafe.embrace.danger
 
+    private def withConnection[A](f: (IoUringDriver, PosixHandle, RecordingSocketBindings, Fiber.Unsafe[Unit, Any]) => A <
+        (Async & Abort[Timeout]))(using
+        Frame
+    ): A < (Async & Abort[Timeout]) =
+        PosixTestSockets.assumeUring()
+        val depth     = math.max(256, kyo.net.ioPoolSize() * 64)
+        val realUring = Ffi.load[IoUringBindings]
+        val realRing  = Buffer.alloc[Byte](realUring.kyo_uring_sizeof().toInt)
+        val rc        = realUring.io_uring_queue_init(depth, realRing, 0)
+        if rc != 0 then
+            realRing.close()
+            throw Closed("IoUringDriverDeferredCloseGuardTest", summon[Frame], s"queue_init failed: rc=$rc")
+        val spy     = RecordingSocketBindings(Ffi.load[SocketBindings])
+        val driver  = TestDrivers.forBindings(realUring, realRing, spy)
+        val stopped = driver.start()
+        Sync.ensure(Sync.defer(driver.close())) {
+            PosixTestSockets.loopbackPair(spy).map { case (client, accepted) =>
+                val handle = PosixHandle.socket(accepted, PosixHandle.DefaultReadBufferSize, Absent, Frame.internal)
+                handle.driver = driver
+                Sync.ensure(Sync.defer(discard(spy.close(client)))) {
+                    f(driver, handle, spy, stopped)
+                }
+            }
+        }
+    end withConnection
+
     "IoUringDriver deferred close guard race" - {
+
+        "closing a split descriptor cancels an idle recv without closing the borrowed socket" in {
+            withConnection { (driver, owner, spy, _) =>
+                val handle = PosixHandle.split(owner.readFd, 1, PosixHandle.DefaultReadBufferSize, Frame.internal)
+                handle.driver = driver
+                val conn = kyo.net.internal.transport.Connection.init(handle, driver, 1)
+                Sync.ensure(Sync.defer(driver.closeHandle(owner))) {
+                    discard(conn.start())
+                    driver.submitEngineOp(() => conn.close())
+                    Async.timeout(5.seconds)(conn.released.safe.get).map { _ =>
+                        assert(spy.closeCounts.getOrDefault(owner.readFd, 0) == 0)
+                    }
+                }
+            }
+        }
+
+        "abort discards writes still queued on the engine before they reach the socket" in {
+            withConnection { (driver, handle, _, _) =>
+                val conn = kyo.net.internal.transport.Connection.init(handle, driver, 1)
+                val sent = Promise.Unsafe.init[Boolean, Any]()
+                driver.submitEngineOp { () =>
+                    discard(driver.write(handle, Span.fromUnsafe(Array[Byte](1)), 0))
+                    driver.submitEngineOp(() => sent.completeDiscard(Result.succeed(handle.rawSendInFlight)))
+                    conn.abort()
+                }
+                conn.released.safe.get.andThen(sent.safe.get).map(inFlight => assert(!inFlight))
+            }
+        }
+
+        "driver shutdown discharges a connection waiting for its final send" in {
+            withConnection { (driver, handle, spy, stopped) =>
+                val conn    = kyo.net.internal.transport.Connection.init(handle, driver, 1)
+                val payload = Span.fromUnsafe(new Array[Byte](8 * 1024 * 1024))
+                // Queue the send, drain request and driver shutdown on the same turn, before a send completion can run.
+                driver.submitEngineOp { () =>
+                    discard(conn.start())
+                    discard(conn.outbound.offer(payload))
+                    conn.close()
+                    driver.submitEngineOp(() => driver.close())
+                }
+                stopped.safe.get.map { _ =>
+                    assert(spy.closeCounts.getOrDefault(handle.readFd, 0) == 1)
+                    assert(conn.released.done())
+                }
+            }
+        }
+
+        "a driver-initiated close publishes release only after the socket close completes" in {
+            withConnection { (driver, handle, spy, _) =>
+                val conn = kyo.net.internal.transport.Connection.init(handle, driver, 1)
+                val hold = spy.holdClose(handle.readFd)
+                // A fatal record can send the handle to the driver before the read pump asks the connection to close.
+                driver.closeHandle(handle)
+                for
+                    _ <- spy.closed(handle.readFd).safe.get
+                    pending = !conn.released.done()
+                    _ <- Sync.defer {
+                        conn.close()
+                        hold.completeUnitDiscard()
+                    }
+                    _ <- conn.released.safe.get
+                yield
+                    assert(pending)
+                    assert(spy.closeCounts.getOrDefault(handle.readFd, 0) == 1)
+                end for
+            }
+        }
 
         "keeps a racing PosixHandle.close caller deferred until the real close(fd) credit is installed, so it is never stranded" in {
             PosixTestSockets.assumeUring()

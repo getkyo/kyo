@@ -13,7 +13,6 @@ import kyo.net.NetDriverUnsupportedException
 import kyo.net.NetErrno
 import kyo.net.NetException
 import kyo.net.internal.TlsEngine
-import kyo.net.internal.transport.IoDriver
 import kyo.net.internal.transport.ReadOutcome
 import kyo.net.internal.transport.WriteResult
 import kyo.net.internal.util.GrowableByteBuffer
@@ -107,7 +106,7 @@ final private[net] class IoUringDriver private[posix] (
     // making the indefinite park safe. When false (kernel < 5.5), fall back to the bounded ReapTimeoutNs floor so a lost CQE
     // can never hang the loop indefinitely.
     nodropAvailable: Boolean
-) extends IoDriver[PosixHandle], TlsEngineIo:
+) extends PosixIoDriver, TlsEngineIo:
 
     // Whether the wake multishot POLL_ADD is currently armed on the ring. Reap-carrier-only (armWake runs in runCycle and completeMultishot, both
     // on the reap carrier), so a plain var is single-owner. The reap wait parks indefinitely only when this is true, NODROP is confirmed, and no
@@ -618,7 +617,7 @@ final private[net] class IoUringDriver private[posix] (
             // closeHandle defers freeResources (which clears the pending tail) until this endWrite fires, so the tail is never cleared while
             // the flush reads it. The send SQE submitted below reaps asynchronously; its CQE re-flush runs as a SEPARATE later engine op.
             try
-                try appendRaw(handle, data, offset)
+                try if !handle.abortWrites then appendRaw(handle, data, offset)
                 finally handle.landQueuedWrite(queued)
                 flushRaw(handle)
             finally discard(handle.endWrite())
@@ -656,7 +655,7 @@ final private[net] class IoUringDriver private[posix] (
     private def flushRaw(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
         // Driver closing: never get_sqe on a ring the teardown is reclaiming (mirrors flushTls). A raw flush is normally unreachable during
         // close (writes are rejected at `write` and the reap loop's stalled re-flush has exited), so this is the defensive boundary.
-        if closedFlag.get() then ()
+        if closedFlag.get() || handle.abortWrites then ()
         else if handle.rawSendInFlight then
             () // a send SQE is already outstanding; its onRawSendComplete re-flushes any bytes appended meanwhile
         else
@@ -731,7 +730,7 @@ final private[net] class IoUringDriver private[posix] (
             // drainCiphertext run. The send SQE submitted below reaps asynchronously; its CQE re-flush runs as a SEPARATE later engine op.
             try
                 val ok =
-                    try encryptPlaintext(handle, data, engine)((drain, n) => appendPending(handle, drain, n))
+                    try !handle.abortWrites && encryptPlaintext(handle, data, engine)((drain, n) => appendPending(handle, drain, n))
                     finally handle.landQueuedWrite(data.size)
                 if ok then flushTls(handle)
             finally discard(handle.endWrite())
@@ -787,7 +786,7 @@ final private[net] class IoUringDriver private[posix] (
         // Driver closing: do not get_sqe on a ring the teardown is reclaiming, and do not submit a close_notify send whose CQE the exiting
         // reap loop would never deliver (which would strand the deferred close and leak the engine). Skipping it lets registerDeferredClose
         // see nothing in flight and free the connection now (force-close on shutdown; the peer sees a reset instead of a graceful close_notify).
-        if closedFlag.get() then ()
+        if closedFlag.get() || handle.abortWrites then ()
         else if handle.sendInFlight then
             () // a send SQE is already outstanding; its onTlsSendComplete re-flushes any bytes appended meanwhile
         else if handle.rawSendInFlight || rawTailHasUnsent(handle) then
@@ -992,7 +991,7 @@ final private[net] class IoUringDriver private[posix] (
     end cancel
 
     /** Listener teardown, sequenced on the reap carrier so a queued accept arm can never outlive the listen fd (the ghost-accept hazard the
-      * [[IoDriver.closeListener]] contract describes). [[awaitAccept]] only ENQUEUES the accept arm; a `cancel` + fd close on the caller
+      * [[kyo.net.internal.transport.IoDriver.closeListener]] contract describes). [[awaitAccept]] only ENQUEUES the accept arm; a `cancel` + fd close on the caller
       * carrier can run before that arm drains, in which case `cancel` sees no pending entry, the fd number is freed and recycled (typically
       * by the very next listener), and the late-draining arm preps an accept SQE against the recycled socket with the closed listener's
       * promise and handler, stealing one connection per ghost. Running the teardown as an engine op closes every window:
@@ -1058,6 +1057,21 @@ final private[net] class IoUringDriver private[posix] (
     // socket stream into handle.readBuffer under load, fabricating a corrupt handshake record). The handshake reads exclusively through awaitRead.
     override def inlineRecvSafe: Boolean = false
 
+    override def awaitWriteDrain(handle: PosixHandle, drained: () => Unit)(using AllowUnsafe, Frame): Unit =
+        if handle.tls.isEmpty && handle.unsentTailBytes == 0 then drained()
+        else
+            submitEngineOp { () =>
+                if closedFlag.get() || handle.abortWrites then drained()
+                else
+                    // Include close_notify in the same bounded drain as application writes.
+                    handle.tls.foreach { engine =>
+                        if handle.beginWrite() then
+                            try shutdownTls(handle, engine)
+                            finally discard(handle.endWrite())
+                    }
+                    handle.awaitWriteDrain(drained)
+            }
+
     /** Whether a backpressured `handle`'s peer has closed, for the ReadPump's grace poll. io_uring keeps no standing read registration (its recv
       * SQEs are one-shot), so there is no edge-delivered latch to read; a non-blocking `poll(2)` off the ring (racing no reap-carrier SQE/CQE) asks
       * the kernel directly. Skipped on a closing handle (its fd may be closed/recycled, and closeFn's CAS makes a stray reclaim a no-op regardless).
@@ -1101,8 +1115,9 @@ final private[net] class IoUringDriver private[posix] (
             submitEngineOp { () =>
                 // cancel fails the handle's pending promises now; the actual fd/buffer close is deferred until the in-flight count drops to 0.
                 cancel(handle)
+                // A wired connection already included the alert in its drain, or explicitly aborted it.
                 handle.tls match
-                    case Present(engine) =>
+                    case Present(engine) if handle.releaseSignal.isEmpty =>
                         // TLS close: emit this side's close_notify (RFC 8446 6.1 / RFC 5246 7.2.1) and submit the alert as a TLS send SQE BEFORE the fd
                         // is closed. The send SQE counts as an in-flight op, so closeNow (which runs only once in-flight reaches 0) waits for the alert's
                         // CQE to reap before closing the fd: the close_notify reaches the peer ahead of the FIN, no thread blocked, no wait for the peer's.
@@ -1112,43 +1127,42 @@ final private[net] class IoUringDriver private[posix] (
                             end try
                         end if
                         registerDeferredClose(handle)
-                    case Absent =>
+                    case _ =>
                         registerDeferredClose(handle)
                 end match
             }
         end if
     end closeHandle
 
-    /** Submit an `IORING_OP_ASYNC_CANCEL` for every connect this handle still has in flight, so the kernel completes it and the handle's
-      * in-flight count can reach zero. Without this a connect against a peer that never answers pins its deferred close forever.
-      *
-      * Runs on the reap carrier: every caller reaches it through [[closeHandle]]'s `submitEngineOp`, which is the single `get_sqe`
-      * producer. A full SQ is left alone rather than parked in [[stalledSubmits]]: the entry there is keyed by the op it re-arms, and a
-      * cancel has no op of its own to re-arm, so the TARGET's key is parked in [[stalledCancels]] and retried on the next reap turn once
-      * submit has freed a slot. Dropping it instead is not good enough: a loaded leg owed 66 deferred closes at once, the SQ filled, and the
-      * connects that never received a cancel never reaped, stranding a descriptor until teardown.
+    /** Cancel connects, borrowed-fd reads (no shutdown), and outstanding sends on abort. A full submission queue parks the target key for a retry.
+      * The original completion still owns its pinned buffer and its in-flight count until the kernel returns it.
       */
-    private def forceInFlightConnects(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
+    private def forceInFlightOps(handle: PosixHandle)(using AllowUnsafe, Frame): Unit =
         val id = handle.id.packed
         pending.forEach { (key, op) =>
-            op match
-                case PendingOp.Connect(_, h) if h.id.packed == id =>
-                    uring.kyo_uring_get_sqe(ring) match
-                        case Present(sqe) =>
-                            val cancelKey = cancelKeyGen.getAndDecrement()
-                            discard(cancelTargets.put(java.lang.Long.valueOf(cancelKey), java.lang.Long.valueOf(key)))
-                            uring.kyo_uring_prep_cancel64(sqe, key, 0)
-                            uring.kyo_uring_sqe_set_data64(sqe, cancelKey)
-                            discard(diagCancelSubmitted.incrementAndGet())
-                            submitBatched()
-                        case Absent =>
-                            discard(diagCancelParked.incrementAndGet())
-                            discard(stalledCancels.add(key))
-                    end match
-                case _ => ()
-            end match
+            val cancel = op match
+                case PendingOp.Read(_, _, _, _, _, _)                          => handle.readFd != handle.writeFd
+                case PendingOp.Connect(_, _)                                   => true
+                case PendingOp.Write(_, _, _, _) | PendingOp.TlsWrite(_, _, _) => handle.abortWrites
+                case _                                                         => false
+            if cancel && op.handle.id.packed == id then cancelOp(key)
         }
-    end forceInFlightConnects
+    end forceInFlightOps
+
+    private def cancelOp(key: Long)(using AllowUnsafe): Unit =
+        uring.kyo_uring_get_sqe(ring) match
+            case Present(sqe) =>
+                val cancelKey = cancelKeyGen.getAndDecrement()
+                discard(cancelTargets.put(java.lang.Long.valueOf(cancelKey), java.lang.Long.valueOf(key)))
+                uring.kyo_uring_prep_cancel64(sqe, key, 0)
+                uring.kyo_uring_sqe_set_data64(sqe, cancelKey)
+                discard(diagCancelSubmitted.incrementAndGet())
+                submitBatched()
+            case Absent =>
+                discard(diagCancelParked.incrementAndGet())
+                discard(stalledCancels.add(key))
+        end match
+    end cancelOp
 
     /** Retry the cancels that could not reach a full submission queue, once per reap turn from [[reArmStalledSubmits]], after submit has freed
       * SQ slots. A key whose target has since completed on its own is dropped rather than re-submitted: `pending` no longer holds it, so there
@@ -1160,20 +1174,7 @@ final private[net] class IoUringDriver private[posix] (
             stalledCancels.clear()
             while !batch.isEmpty do
                 val key = batch.poll()
-                if pending.containsKey(key) then
-                    uring.kyo_uring_get_sqe(ring) match
-                        case Present(sqe) =>
-                            val cancelKey = cancelKeyGen.getAndDecrement()
-                            discard(cancelTargets.put(java.lang.Long.valueOf(cancelKey), java.lang.Long.valueOf(key)))
-                            uring.kyo_uring_prep_cancel64(sqe, key, 0)
-                            uring.kyo_uring_sqe_set_data64(sqe, cancelKey)
-                            discard(diagCancelSubmitted.incrementAndGet())
-                            submitBatched()
-                        case Absent =>
-                            discard(diagCancelParked.incrementAndGet())
-                            discard(stalledCancels.add(key))
-                    end match
-                end if
+                if pending.containsKey(key) then cancelOp(key)
             end while
     end retryStalledCancels
 
@@ -1210,7 +1211,9 @@ final private[net] class IoUringDriver private[posix] (
                 val claimedHere = handle.readFd == handle.writeFd && handle.claimFdClose()
                 if claimedHere then
                     handle.markDeferredFdClose()
-                    discard(sockets.shutdown(handle.readFd, PosixConstants.SHUT_RD))
+                    // An abort must wake a kernel send even if the peer never reads again.
+                    val how = if handle.abortWrites then PosixConstants.SHUT_RDWR else PosixConstants.SHUT_RD
+                    discard(sockets.shutdown(handle.readFd, how))
                 end if
                 // The SHUT_RD above forces an in-flight RECV to reap, but it does nothing for an in-flight CONNECT: shutdown(2) has no
                 // effect on a socket that is not yet established, and `cancel` fails only the local promise. So the in-flight count for a
@@ -1222,7 +1225,7 @@ final private[net] class IoUringDriver private[posix] (
                 // correct even when a racing transport-path closer owns the fd and even if that fd number has already been recycled. The
                 // target is either still in flight (reaped as -ECANCELED) or already complete (-ENOENT), and neither outcome touches a
                 // descriptor this driver no longer owns. Gating it on the claim is what left the previous attempt short.
-                forceInFlightConnects(handle)
+                forceInFlightOps(handle)
                 // Register the deferred close, then re-check: if the reap loop drained the count between the read above and this put, it already
                 // ran (and removed) nothing, so claim the registration back and close here. This closes the close-vs-reap race either way.
                 // putIfAbsent, not put: a SECOND closeHandle for this same handle (production pair: an onFatal closeHandle plus the
@@ -1314,9 +1317,9 @@ final private[net] class IoUringDriver private[posix] (
         if handle.readFd == handle.writeFd then
             if handle.claimFdClose() then
                 discard(sockets.shutdown(handle.readFd, PosixConstants.SHUT_RDWR))
-                handle.fdCloseSink = Present(() => discard(takeNow(sockets.close(handle.readFd))))
+                handle.fdCloseSink = Present(() => handle.closeSocket(sockets))
             else if handle.consumeDeferredFdClose() then
-                handle.fdCloseSink = Present(() => discard(takeNow(sockets.close(handle.readFd))))
+                handle.fdCloseSink = Present(() => handle.closeSocket(sockets))
         end if
         PosixHandle.close(handle)
         // The requested close has completed; drop it from the teardown force-close set.
@@ -1446,7 +1449,13 @@ final private[net] class IoUringDriver private[posix] (
     private def teardownRing()(using AllowUnsafe, Frame): Unit =
         if teardownDone.compareAndSet(false, true) then
             val closed = Closed(label, Frame.internal, "driver closed")
-            pending.forEach((_, op) => op.failPromise(closed))
+            // A final send reports Done to the pump before its CQE. With no further reap, settle the waiting
+            // connection here so the pendingCloses sweep below owns the descriptor after queue_exit.
+            pending.forEach { (_, op) =>
+                op.failPromise(closed)
+                op.handle.failPendingWrites(closed)
+            }
+            stalledSends.forEach(_.failPendingWrites(closed))
             // The ring teardown reclaims any kernel-owned buffers; release every per-write buffer we still hold so none leaks.
             pending.forEach((_, op) => op.releaseBuffer())
             // Close any accepted fd whose Accept CQE the reap loop never reaped (a peer connected in the window between the loop's final
@@ -1989,7 +1998,7 @@ final private[net] class IoUringDriver private[posix] (
 
     /** Re-issue the forcing cancel for handles whose deferred close has been owed for a long time.
       *
-      * [[forceInFlightConnects]] runs ONCE, when the close is first deferred. A cancel that never reaches the kernel at all leaves nothing to
+      * [[forceInFlightOps]] runs ONCE, when the close is first deferred. A cancel that never reaches the kernel at all leaves nothing to
       * judge and nothing to retry: [[retryStalledCancels]] only sees a cancel the submission queue rejected, and the result-based re-arm only
       * sees a cancel that actually reaped. Anything lost between those two, and any op that became stuck after the single forcing pass, is
       * owed until the ring tears down, which in a long-lived process never happens.
@@ -2001,7 +2010,7 @@ final private[net] class IoUringDriver private[posix] (
         if !closeAfterDrain.isEmpty && (diagReapCycles % ReForceInterval) == 0L then
             val it = closeAfterDrain.values().iterator()
             while it.hasNext do
-                forceInFlightConnects(it.next())
+                forceInFlightOps(it.next())
         end if
     end reForceStaleDeferredCloses
 
@@ -2418,7 +2427,7 @@ final private[net] class IoUringDriver private[posix] (
             discard(uring.kyo_uring_eventfd_read(wakeFd))
             if !more then wakePollArmed = false
         else if cancelTargets.containsKey(java.lang.Long.valueOf(key)) then
-            // A cancel issued by [[forceInFlightConnects]] reaped. Its own result decides whether the forcing actually happened: 0 means the
+            // A cancel issued by [[forceInFlightOps]] reaped. Its own result decides whether the forcing actually happened: 0 means the
             // kernel cancelled the target and -ENOENT means the target had already completed, and in both the deferred close is discharged
             // by the TARGET's completion rather than this one. ANY OTHER RESULT MEANS THE FORCING DID NOT TAKE. -EALREADY is the case that
             // matters under load: the target was already executing (mid-issue, or punted to a worker), so the kernel declines to cancel it

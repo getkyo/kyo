@@ -329,12 +329,16 @@ private[kyo] object UnsafeServerDispatch:
                     val method = request.method
                     val found  = router.findParsed(method, request, lookup)
 
-                    // Reject before dispatch if the declared body exceeds the limit. Both Content-Length and Transfer-Encoding is already
-                    // 400'd upstream (RFC 9112 section 9.5); the `!request.isChunked` guard skips a chunked body, whose length no header declares.
-                    // A streaming route is exempt, as it is for a chunked body: its handler reads the body as it arrives and holds none of it,
-                    // so maxContentLength, the bound on a body held in memory, does not apply to it.
-                    val streamed = found.isSuccess && lookup.isStreamingRequest
-                    if cl > max && !request.isChunked && !streamed then
+                    // A single route's framing is known here. For alternatives, the handler fiber must decode the path
+                    // before accepting an upload or sending 100 Continue. Capture codecs are application code.
+                    val alternatives = found.isSuccess && router.hasNextCandidate(lookup) && !request.isUpgrade
+                    val streamed     = found.isSuccess && lookup.isStreamingRequest
+                    if request.isUpgrade && found.isSuccess && router.endpoint(lookup).isInstanceOf[WebSocketHttpHandler] &&
+                        (method != HttpMethod.GET || request.isHttp10 || cl > 0 || request.isChunked)
+                    then
+                        // HTTP request bytes cannot become WebSocket frames. Reject before 100 Continue or any application check.
+                        answerAndContinue(request, bodySpan, () => writeBadRequest(streamCtx))
+                    else if cl > max && !request.isChunked && !streamed && !alternatives then
                         // The over-limit body is never consumed (417 withholds it, 413 declined it), so the connection
                         // cannot be reused: answerAndContinue closes it (RFC 9112 section 9.3). The 417-vs-413
                         // selection on expectContinue is preserved.
@@ -352,7 +356,7 @@ private[kyo] object UnsafeServerDispatch:
                                 if streamCtx.phase == Http1StreamContext.ReadPhase.BodyPending then startIdleTimer()
                                 // Send 100 Continue if client expects it and CL is within limits. An HTTP/1.0 request's expectation is
                                 // ignored (RFC 9110 section 10.1.1).
-                                if request.expectContinue && !request.isHttp10 then
+                                if request.expectContinue && !request.isHttp10 && !alternatives && !request.isUpgrade then
                                     writeContinue(streamCtx)
                                 dispatchHandler(
                                     router,
@@ -362,7 +366,6 @@ private[kyo] object UnsafeServerDispatch:
                                     config,
                                     clock,
                                     parser,
-                                    lookup,
                                     continueKeepAlive,
                                     () => endConnection(),
                                     write => answerAndContinue(request, bodySpan, write),
@@ -450,7 +453,6 @@ private[kyo] object UnsafeServerDispatch:
         config: HttpServerConfig,
         clock: Clock,
         parser: Http1Parser,
-        routeLookup: RouteLookup,
         restartParser: () => Unit,
         closeNow: () => Unit,
         answerAndContinue: (() => Unit) => Unit,
@@ -465,13 +467,8 @@ private[kyo] object UnsafeServerDispatch:
                 // handler runs for a peer that is gone, nothing is written, and the connection is closed.
                 closeNow()
             case wsHandler: WebSocketHttpHandler if request.isUpgrade =>
-                // HttpWebSocket upgrade: take any leftover bytes from the parser buffer,
-                // inject them into the inbound channel so WebSocketCodec can consume them,
-                // then dispatch to the WS handler. Parser is NOT restarted (WS is terminal).
-                val leftover = parser.takeRemainingBytes()
-                if !leftover.isEmpty then
-                    discard(streamCtx.inbound.offer(leftover))
-                dispatchWebSocket(wsHandler, streamCtx, request, closeNow, handlers)
+                // Bytes the parser read past the head precede every read still queued on the channel.
+                dispatchWebSocket(wsHandler, streamCtx, request, parser.takeRemainingBytes(), clock, closeNow, onClosing, handlers)
             case _: WebSocketHttpHandler =>
                 // WS handler but no upgrade headers -- not a valid WS handshake
                 answerAndContinue(() => writeErrorResponse(streamCtx, HttpRouter.FindError.NotFound))
@@ -535,167 +532,124 @@ private[kyo] object UnsafeServerDispatch:
         result
     end spawnHandler
 
-    /** Dispatch a HttpWebSocket upgrade in a new fiber.
-      *
-      * Creates a ChannelBackedStream from the connection's channels, sends the 101 Switching Protocols response via
-      * WebSocketCodec.acceptUpgrade, then runs the HttpWebSocket session. The HTTP parser is NOT restarted — HttpWebSocket is terminal for
-      * the connection. The session stays out of the connection's handler slot: it sees its peer's close through its stream and must still
-      * run what follows, so the server's close interrupts it rather than its connection's.
-      */
+    /** The upgrade is terminal for this HTTP parser. Keep server ownership of the session until the handshake and cleanup finish. */
     private def dispatchWebSocket(
         wsHandler: WebSocketHttpHandler,
         streamCtx: Http1StreamContext,
         request: ParsedRequest,
+        leftover: Span[Byte],
+        clock: Clock,
         closeNow: () => Unit,
+        onClosing: Maybe[Fiber.Unsafe[Unit, Any]],
         handlers: Maybe[InflightHandlers]
     )(using AllowUnsafe, Frame): Unit =
+        val pending = AtomicBoolean.Unsafe.init(true)
         val headers = request.headers
-        // Carry the query string into the handler's request url: a WebSocket upgrade target
-        // may put data in the query (e.g. the Slack Socket Mode connection ticket), so a
-        // handler must be able to read it via req.query, exactly as a non-upgrade request can.
         val url     = HttpUrl(Absent, "", 0, request.pathAsString, request.queryRawString)
+        val upgrade = HttpRequest(HttpMethod.GET, url, headers, Record.empty)
         val conn    = new ChannelBackedStream(streamCtx.inbound, streamCtx.outbound)
-        val session =
-            Abort.run[Any](
-                WebSocketCodec.acceptUpgrade(conn, headers, wsHandler.wsConfig).andThen {
-                    serveWebSocket(conn, streamCtx.inbound, streamCtx.outbound, wsHandler, headers, url)
-                }
-            ).map {
-                case Result.Failure(error) =>
-                    Log.error(s"UnsafeServerDispatch: HttpWebSocket upgrade failed: $error")
-                case Result.Panic(t) =>
-                    Log.error("UnsafeServerDispatch: HttpWebSocket upgrade panic", t)
-                case Result.Success(_) => Kyo.unit
-            }.unit
-        discard(spawnHandler(session, closeNow, handlers, true))
-    end dispatchWebSocket
+        val wire    = if leftover.isEmpty then conn.read else Stream.init(Seq(leftover)).concat(conn.read)
 
-    /** Three concurrent fibers: read loop, write loop, user handler. Server does NOT mask (RFC 6455 section 5.1).
-      *
-      * Inbound channel feeds decoded frames to the user handler, outbound channel sends frames written by the user handler to the wire.
-      */
-    private def serveWebSocket(
-        conn: ChannelBackedStream,
-        inboundRaw: Channel.Unsafe[Span[Byte]],
-        outboundRaw: Channel.Unsafe[Span[Byte]],
-        wsHandler: WebSocketHttpHandler,
-        headers: HttpHeaders,
-        url: HttpUrl
-    )(using Frame): Unit < (Async & Scope) =
-        Channel.initUnscopedWith[HttpWebSocket.Payload](wsHandler.wsConfig.bufferSize) { inbound =>
-            Channel.initUnscopedWith[HttpWebSocket.Payload](wsHandler.wsConfig.bufferSize) { outbound =>
-                AtomicRef.initWith(Absent: Maybe[(Int, String)]) { closeReasonRef =>
-                    Fiber.Promise.init[Unit, Any].map { peerClosedPromise =>
-                        // closeFn routes ws.close through the outbound channel: it sets closeReasonRef and closes outbound
-                        // keeping its queued frames, so the write fiber, the single writer to conn, writes every frame put
-                        // before the close and then the Close frame.
-                        val closeFn: (Int, String) => Unit < Async = (code, reason) =>
-                            closeReasonRef.set(Present((code, reason))).andThen {
-                                WebSocketCodec.closeKeepingQueued(outbound)
-                            }
-                        val ws      = new HttpWebSocket(inbound, outbound, closeReasonRef, peerClosedPromise, closeFn)
-                        val request = HttpRequest(HttpMethod.GET, url, headers, Record.empty)
+        def refuse(halt: HttpResponse.Halt): Unit < Sync =
+            // Unsafe: HTTP owns the response only until 101 is written. No request follows a refused upgrade on this connection.
+            Sync.Unsafe.defer {
+                streamCtx.requestConnectionClose()
+                if halt.response.status.code < 200 then writeInternalError(streamCtx)
+                else writeHalt(streamCtx, halt, false)
+            }
 
-                        Fiber.init {
-                            Loop(conn.read) { stream =>
-                                WebSocketCodec.readFrameWith(
-                                    stream,
-                                    conn,
-                                    readBufferCapacity(wsHandler.wsConfig.maxFrameSize),
-                                    (cr: (Int, String)) => closeReasonRef.set(Present(cr)),
-                                    mask = false
-                                ) { (frame, remaining) =>
-                                    inbound.put(frame).andThen(Loop.continue(remaining))
+        def session = Clock.let(clock) {
+            Abort.run[HttpResponse.Halt](wsHandler.handshake(upgrade)).map {
+                case _ if !pending.getAndSet(false) || onClosing.exists(_.done()) => Kyo.unit
+                case Result.Failure(halt)                                         => refuse(halt)
+                case Result.Panic(_: Closed)                                      => Kyo.unit
+                case Result.Panic(t)                                              =>
+                    Log.error(
+                        "WebSocket handshake failed",
+                        t
+                    ).andThen(refuse(HttpResponse.Halt(HttpResponse(HttpStatus.InternalServerError))))
+                case Result.Success(response) if response.status != HttpStatus.SwitchingProtocols =>
+                    refuse(HttpResponse.Halt(HttpResponse(response.status, response.headers, Record.empty)))
+                case Result.Success(response) if response.headers.invalidField.isDefined =>
+                    refuse(HttpResponse.Halt(HttpResponse(HttpStatus.InternalServerError)))
+                case Result.Success(response) =>
+                    Abort.run[HttpException](WebSocketCodec.acceptUpgrade(
+                        conn,
+                        response.fields.upgradeRequest.headers,
+                        wsHandler.wsConfig,
+                        response.headers
+                    )).map {
+                        case Result.Success(_) =>
+                            WebSocketSession.run(conn, wire, wsHandler.wsConfig, mask = false) { ws =>
+                                Abort.run[Closed](wsHandler.wsHandler(response.fields.upgradeRequest, ws)).map {
+                                    case Result.Panic(t) => Log.error("WebSocket handler failed", t)
+                                    case _               => Kyo.unit
                                 }
                             }
-                        }.map { readFiber =>
-                            Fiber.init {
-                                // Monitor: on read EOF (peer close), close inbound keeping the frames that arrived before
-                                // it, and complete peerClosedPromise so ws.onPeerClose fires. Outbound is intentionally NOT
-                                // closed here: applications that want the sender fiber to exit promptly on peer close
-                                // compose ws.onPeerClose into their own race (see HttpWebSocket.onPeerClose docs).
-                                readFiber.getResult.map { result =>
-                                    val log = result match
-                                        case Result.Failure(_) => Kyo.unit
-                                        case Result.Panic(t)   => Log.warn("HttpWebSocket server reader panicked", t)
-                                        case Result.Success(_) => Kyo.unit
-                                    log.andThen(WebSocketCodec.closeKeepingQueued(inbound)).andThen(peerClosedPromise.completeUnit.unit)
-                                }
-                            }.map { monitorFiber =>
-                                Fiber.init {
-                                    // Write fiber: drains outbound, then emits the close frame inline (single writer
-                                    // to conn), then closes outbound. Broader Abort.run[Throwable] preserves the
-                                    // pre-existing "log + close outbound on wire failure" contract.
-                                    Abort.run[Throwable] {
-                                        Loop.foreach {
-                                            outbound.take.map { frame =>
-                                                WebSocketCodec.writeFrame(conn, frame, mask = false).andThen(Loop.continue)
-                                            }
-                                        }
-                                    }.map { result =>
-                                        val log = result match
-                                            case Result.Failure(_: Closed) => Kyo.unit
-                                            case Result.Failure(e)         => Log.warn(s"HttpWebSocket server writer failed: $e")
-                                            case Result.Panic(t)           => Log.warn("HttpWebSocket server writer panicked", t)
-                                            case Result.Success(_)         => Kyo.unit
-                                        log.andThen {
-                                            closeReasonRef.get.map {
-                                                case Present((code, reason)) =>
-                                                    Abort.run[Any](WebSocketCodec.writeClose(conn, code, reason, mask = false)).unit
-                                                case Absent => Kyo.unit
-                                            }
-                                        }.andThen(outbound.closeDiscard)
-                                    }
-                                }.map { writeFiber =>
-                                    Sync.ensure(
-                                        readFiber.interrupt.unit
-                                            .andThen(writeFiber.interrupt.unit)
-                                            .andThen(monitorFiber.interrupt.unit)
-                                            .andThen(outbound.closeDiscard)
-                                    ) {
-                                        Abort.run[Any](wsHandler.wsHandler(request, ws)).map { _ =>
-                                            // After handler returns: if no close reason was registered AND the reader
-                                            // hasn't already observed EOF, install a 1000 close reason. Then close outbound in
-                                            // every case, since the write fiber exits only once outbound is closed, and await it
-                                            // so the queued frames and any close frame hit the wire before the Sync.ensure
-                                            // finalizer interrupts it. The wait is bounded by closeTimeout, so a peer that stops
-                                            // reading cannot hold the session open.
-                                            closeReasonRef.get.map {
-                                                case Absent =>
-                                                    readFiber.done.map { isDone =>
-                                                        if isDone then Kyo.unit
-                                                        else closeReasonRef.set(Present((1000, "")))
-                                                    }
-                                                case _ => Kyo.unit
-                                            }.andThen(WebSocketCodec.closeKeepingQueued(outbound))
-                                                .andThen(Abort.run[Timeout](
-                                                    Async.timeout(wsHandler.wsConfig.closeTimeout)(writeFiber.get)
-                                                ).unit)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        case Result.Failure(_) => refuse(HttpResponse.Halt(HttpResponse.badRequest))
+                        case Result.Panic(t)   => Log.error("WebSocket upgrade failed", t)
                     }
-                }
             }
         }
-    end serveWebSocket
+        spawnHandler(session, closeNow, handlers, true).foreach { fiber =>
+            // A check can block on an external service. After acceptance the session itself observes EOF and drains queued reads.
+            onClosing.foreach(_.onComplete { _ =>
+                if pending.getAndSet(false) then discard(fiber.interrupt(Result.Panic(HandlerConnectionClosed)))
+            })
+            fiber.onComplete(_ => closeNow())
+        }
+    end dispatchWebSocket
 
-    /** Serve a request inside safe Kyo context.
-      *
-      * Builds HttpHeaders and path captures from the ParsedRequest + RouteLookup, then delegates to the endpoint's
-      * serveBuffered/serveStreaming method (which handles RouteUtil decoding internally). Finally encodes the response and writes it via
-      * the StreamContext.
-      *
-      * Note: `request.method`, `request.pathAsString`, `request.headers` are pure reads from the immutable packed byte array.
-      * `streamCtx.readBody` accesses the mutable `_bodySpan` field which is safe because the callback runs synchronously -- the body is set
-      * before this method is invoked and not modified until the next request.
-      */
-    private def serveRequest[In, Out, E](
+    /** Resolve path alternatives before reading the body. Only a capture mismatch selects another candidate. */
+    private def serveRequest(
         router: HttpRouter,
-        endpoint: HttpHandler[In, Out, E],
+        endpoint: HttpHandler[?, ?, ?],
         lookup: RouteLookup,
+        streamCtx: Http1StreamContext,
+        request: ParsedRequest,
+        config: HttpServerConfig,
+        clock: Clock
+    )(using Frame): Unit < (Async & Scope) =
+        val alternatives = router.hasNextCandidate(lookup)
+        // Unsafe: an answer before the body arrives must end the connection after draining what is still owed.
+        def markUnread = Sync.Unsafe.defer {
+            if streamCtx.phase == Http1StreamContext.ReadPhase.BodyPending then streamCtx.requestConnectionClose()
+        }
+
+        @tailrec def select(current: HttpHandler[?, ?, ?]): Unit < (Async & Scope) =
+            val captures = buildCaptures(request, lookup, router.captureNames(lookup))
+            RouteUtil.decodePath(current.route, captures) match
+                case Result.Failure(_: HttpPathDecodeException) if router.advanceToNextCandidate(lookup) =>
+                    select(router.endpoint(lookup))
+                case Result.Failure(error) => markUnread.andThen(writeDecodeError(streamCtx, error))
+                case Result.Panic(t)       =>
+                    // Unsafe: send the failure through the same writer that owns the connection.
+                    Log.error("UnsafeServerDispatch: path decode panic", t).andThen(markUnread).andThen(
+                        Sync.Unsafe.defer(writeInternalError(streamCtx))
+                    )
+                case Result.Success(fields) =>
+                    if alternatives && !lookup.isStreamingRequest && request.contentLength > readBufferCapacity(config.maxContentLength)
+                    then
+                        // Unsafe: the matched route buffers its body, so refuse it before asking the peer to send it.
+                        markUnread.andThen(Sync.Unsafe.defer {
+                            if request.expectContinue then writeExpectationFailed(streamCtx) else writePayloadTooLarge(streamCtx)
+                        })
+                    else
+                        // Unsafe: only the selected route may acknowledge the expectation on the connection.
+                        val proceed =
+                            if alternatives && request.expectContinue && !request.isHttp10 then Sync.Unsafe.defer(writeContinue(streamCtx))
+                            else Kyo.unit
+                        proceed.andThen(serveMatched(current, fields, lookup.isStreamingRequest, streamCtx, request, config, clock))
+                    end if
+            end match
+        end select
+        select(endpoint)
+    end serveRequest
+
+    private def serveMatched[In, Out, E](
+        endpoint: HttpHandler[In, Out, E],
+        fields: DictBuilder[String, Any],
+        streaming: Boolean,
         streamCtx: Http1StreamContext,
         request: ParsedRequest,
         config: HttpServerConfig,
@@ -706,77 +660,9 @@ private[kyo] object UnsafeServerDispatch:
         val headers = request.headers
         val isHead  = method == HttpMethod.HEAD
 
-        // Build path captures from lookup indices + ParsedRequest segment strings
-        val captureNames = router.captureNames(lookup)
-        val captures     = buildCaptures(request, lookup, captureNames)
-
-        // Build query param -- construct HttpUrl directly from components instead of
-        // re-parsing via string interpolation to avoid unnecessary allocation.
         val queryParam = buildQueryParam(request, path)
 
-        // Decode + invoke via HttpHandler.serve* with types resolved through endpoint, no casts.
-        //
-        // When several routes are registered on the same node and method (`/block/{height}` and `/block/{hash}` differ only in what
-        // their captures accept), a path that fails to decode is not an error yet: it means this candidate did not match. Follow the
-        // chain and try the next. The loop runs at most once per registered alternative and only on a request that would otherwise be
-        // rejected; the single-route case exits on the first iteration having done one extra array read.
-        def serveCandidate(
-            current: HttpHandler[?, ?, ?],
-            currentCaptures: Dict[String, String],
-            bodyBytes: Span[Byte]
-        ): Unit < Async =
-            def handle[Out2, E2](
-                ep: HttpHandler[?, Out2, E2],
-                serveResult: Result[HttpException, HttpResponse[Out2] < (Async & Abort[E2 | HttpResponse.Halt])]
-            ): Unit < Async =
-                serveResult match
-                    case Result.Failure(error) =>
-                        // Only a path decode failure can mean "wrong candidate". A bad query param, header or body is a genuine client
-                        // error on a route that did match, and must not silently fall through to another.
-                        val pathMismatch = error match
-                            case _: HttpPathDecodeException => true
-                            case _                          => false
-                        if pathMismatch && router.advanceToNextCandidate(lookup) then
-                            val next = router.endpoint(lookup)
-                            serveCandidate(next, buildCaptures(request, lookup, router.captureNames(lookup)), bodyBytes)
-                        else writeDecodeError(streamCtx, error)
-                        end if
-                    case Result.Panic(e) =>
-                        Log.error("UnsafeServerDispatch: serve decode panic", e).andThen(
-                            Sync.Unsafe.defer(writeInternalError(streamCtx))
-                        )
-                    case Result.Success(handlerComputation) =>
-                        dispatchHandler(handlerComputation, ep, streamCtx, isHead, config, clock)
-                end match
-            end handle
-
-            if lookup.isStreamingRequest then
-                singlePassStream(bodyBytes).map { bodyStream =>
-                    handle(
-                        current,
-                        current.serveStreaming(
-                            currentCaptures,
-                            queryParam,
-                            headers,
-                            bodyStream,
-                            readBufferCapacity(config.maxMultipartPartSize),
-                            path,
-                            method
-                        )
-                    )
-                }
-            else
-                handle(current, current.serveBuffered(currentCaptures, queryParam, headers, bodyBytes, path, method))
-            end if
-        end serveCandidate
-
-        // Serves a request whose body is streamed as it arrives. The handler is decoded first, which reads no body byte: a path that
-        // fails to decode moves to the next registered candidate, as for a buffered body. If that candidate is buffered, the body is
-        // read from `bodyStream` up to `maxContentLength` and dispatch continues through `serveCandidate`. `fault` is why the body
-        // ended early, and `bodyOwed` whether part of it is still on the connection.
-        @tailrec def serveStreamed(
-            current: HttpHandler[?, ?, ?],
-            currentCaptures: Dict[String, String],
+        def serveStreamed(
             bodyStream: Stream[Span[Byte], Async & Abort[HttpException]],
             fault: AtomicRef[Maybe[Throwable]],
             bodyOwed: Boolean < Sync
@@ -786,8 +672,8 @@ private[kyo] object UnsafeServerDispatch:
             def markIfBodyOwed: Unit < Sync =
                 bodyOwed.map(owed => if owed then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit)
 
-            current.serveStreaming(
-                currentCaptures,
+            endpoint.serveStreaming(
+                fields,
                 queryParam,
                 headers,
                 bodyStream,
@@ -795,43 +681,6 @@ private[kyo] object UnsafeServerDispatch:
                 path,
                 method
             ) match
-                case Result.Failure(_: HttpPathDecodeException) if router.advanceToNextCandidate(lookup) =>
-                    val next         = router.endpoint(lookup)
-                    val nextCaptures = buildCaptures(request, lookup, router.captureNames(lookup))
-                    if lookup.isStreamingRequest then
-                        serveStreamed(next, nextCaptures, bodyStream, fault, bodyOwed)
-                    else
-                        Abort.run[HttpException](
-                            bufferStreamBody(
-                                bodyStream,
-                                if request.isChunked then 0 else request.contentLength,
-                                readBufferCapacity(config.maxContentLength)
-                            )
-                        ).map {
-                            case Result.Success(bodyBytes) =>
-                                serveCandidate(next, nextCaptures, bodyBytes)
-                            case Result.Failure(_: HttpPayloadTooLargeException) =>
-                                // Unsafe: marks the connection for closure and writes 413 because any unread body tail cannot be left
-                                // on a reused connection (RFC 9112 section 9.3).
-                                Sync.Unsafe.defer {
-                                    streamCtx.requestConnectionClose()
-                                    writePayloadTooLarge(streamCtx)
-                                }
-                            case Result.Failure(malformed: HttpMalformedBodyException) =>
-                                // Unsafe: marks the connection for closure before 400 because the chunk boundary is undeterminable.
-                                Sync.Unsafe.defer(streamCtx.requestConnectionClose()).andThen(writeDecodeError(streamCtx, malformed))
-                            case Result.Failure(_: HttpConnectionClosedException) =>
-                                // Connection closed before full body arrived; peer is gone, nothing to respond to.
-                                Log.error("UnsafeServerDispatch: inbound channel closed before body was fully read")
-                            case Result.Failure(other) =>
-                                // Unsafe: marks the connection for closure before answering an unexpected body-stream failure.
-                                Sync.Unsafe.defer(streamCtx.requestConnectionClose()).andThen(writeDecodeError(streamCtx, other))
-                            case Result.Panic(t) =>
-                                Log.error("UnsafeServerDispatch: panic reading body", t).andThen(markIfBodyOwed).andThen(
-                                    Sync.Unsafe.defer(writeInternalError(streamCtx))
-                                )
-                        }
-                    end if
                 case Result.Failure(error) =>
                     markIfBodyOwed.andThen(writeDecodeError(streamCtx, error))
                 case Result.Panic(e) =>
@@ -839,11 +688,11 @@ private[kyo] object UnsafeServerDispatch:
                         Sync.Unsafe.defer(writeInternalError(streamCtx))
                     )
                 case Result.Success(handlerComputation) =>
-                    dispatchHandler(handlerComputation, current, streamCtx, isHead, config, clock, Present(fault), Present(bodyOwed))
+                    dispatchHandler(handlerComputation, endpoint, streamCtx, isHead, config, clock, Present(fault), Present(bodyOwed))
             end match
         end serveStreamed
 
-        if lookup.isStreamingRequest && request.isChunked then
+        if streaming && request.isChunked then
             // Chunked streaming: decode chunked framing via ChunkedBodyDecoder
             // into a temporary channel, then stream from that channel.
             val initialBytes = streamCtx.takeBodySpan()
@@ -855,58 +704,60 @@ private[kyo] object UnsafeServerDispatch:
             // section 9.3).
             AtomicRef.initWith[Maybe[Throwable], Unit, Async & Scope](Absent) { fault =>
                 AtomicBoolean.initWith(false) { decoded =>
-                    Channel.initUnscopedWith[Span[Byte]](16) { decodedChan =>
-                        Fiber.init {
-                            Abort.run[Closed | HttpMalformedBodyException | HttpPayloadTooLargeException](
-                                ChunkedBodyDecoder.readStreaming(
-                                    streamCtx.bodyChannel,
-                                    initialBytes,
-                                    decodedChan.unsafe,
-                                    maxControlBytes = readBufferCapacity(config.maxContentLength),
-                                    state,
-                                    onProgress = () => streamCtx.noteBodyProgress(),
-                                    onAwait = () => streamCtx.awaitPeer()
-                                )
-                            ).map {
-                                case Result.Success(_) =>
-                                    // Unsafe: hands the bytes after the terminal chunk to the connection's context and says so in one
-                                    // step, so the settle below never reads the flag between the two.
-                                    Sync.Unsafe.defer {
-                                        streamCtx.setLeftover(state.takePending())
-                                        streamCtx.bodyComplete()
-                                        decoded.unsafe.set(true)
+                    AtomicInt.initWith { readers =>
+                        Channel.initUnscopedWith[Span[Byte]](16) { decodedChan =>
+                            Fiber.init {
+                                Abort.run[Closed | HttpMalformedBodyException | HttpPayloadTooLargeException](
+                                    ChunkedBodyDecoder.readStreaming(
+                                        streamCtx.bodyChannel,
+                                        initialBytes,
+                                        decodedChan.unsafe,
+                                        maxControlBytes = readBufferCapacity(config.maxContentLength),
+                                        state,
+                                        onProgress = () => streamCtx.noteBodyProgress(),
+                                        onAwait = streamCtx.awaitPeerWhile(readers)
+                                    )
+                                ).map {
+                                    case Result.Success(_) =>
+                                        // Unsafe: hands the bytes after the terminal chunk to the connection's context and says so in one
+                                        // step, so the settle below never reads the flag between the two.
+                                        Sync.Unsafe.defer {
+                                            streamCtx.setLeftover(state.takePending())
+                                            streamCtx.bodyComplete()
+                                            decoded.unsafe.set(true)
+                                        }
+                                    case Result.Failure(_: Closed) =>
+                                        fault.set(Present(HttpConnectionClosedException(HttpConnectionClosedException.Phase.BodyTruncated)))
+                                    // A refused framing, an over-limit control plane and a decode that did not end (the handler settled first
+                                    // and interrupted it) all leave the rest of the body on the wire: the close that follows drains it first.
+                                    case Result.Failure(malformed: HttpMalformedBodyException)  => fault.set(Present(malformed))
+                                    case Result.Failure(tooLarge: HttpPayloadTooLargeException) => fault.set(Present(tooLarge))
+                                    case Result.Panic(t)                                        => fault.set(Present(t))
+                                }.andThen(decodedChan.closeAwaitEmpty.unit)
+                            }.map { decoderFiber =>
+                                // The stream ends with the decode's fault after the bytes that arrived: a body that ends before its terminal
+                                // chunk is incomplete (RFC 9112 section 8), and a stream that merely ended would pass for a complete one. An
+                                // HttpException is a failure on the stream's row; anything else was a panic and stays one.
+                                val bodyStream = Stream[Span[Byte], Async & Abort[HttpException]] {
+                                    emitDecodedBody(decodedChan, readers, streamCtx).andThen(fault.get).map {
+                                        case Present(e: HttpException) => Abort.fail(e)
+                                        case Present(t)                => Abort.panic(t)
+                                        case Absent                    => Kyo.unit
                                     }
-                                case Result.Failure(_: Closed) =>
-                                    fault.set(Present(HttpConnectionClosedException(HttpConnectionClosedException.Phase.BodyTruncated)))
-                                // A refused framing, an over-limit control plane and a decode that did not end (the handler settled first
-                                // and interrupted it) all leave the rest of the body on the wire: the close that follows drains it first.
-                                case Result.Failure(malformed: HttpMalformedBodyException)  => fault.set(Present(malformed))
-                                case Result.Failure(tooLarge: HttpPayloadTooLargeException) => fault.set(Present(tooLarge))
-                                case Result.Panic(t)                                        => fault.set(Present(t))
-                            }.andThen(decodedChan.closeAwaitEmpty.unit)
-                        }.map { decoderFiber =>
-                            // The stream ends with the decode's fault after the bytes that arrived: a body that ends before its terminal
-                            // chunk is incomplete (RFC 9112 section 8), and a stream that merely ended would pass for a complete one. An
-                            // HttpException is a failure on the stream's row; anything else was a panic and stays one.
-                            val bodyStream = Stream[Span[Byte], Async & Abort[HttpException]] {
-                                decodedChan.streamUntilClosed().emit.andThen(fault.get).map {
-                                    case Present(e: HttpException) => Abort.fail(e)
-                                    case Present(t)                => Abort.panic(t)
-                                    case Absent                    => Kyo.unit
                                 }
+                                // Unsafe: marks the connection for closure on the handler's fiber, before its completion reads the mark.
+                                // The decode is stopped before `decoded` is read: a decode that had already reached the terminal chunk stays
+                                // decoded, one still running is interrupted and the body stays owed.
+                                val settle = decoderFiber.interrupt.andThen(decoded.get).map { d =>
+                                    if !d then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
+                                }
+                                Sync.ensure(settle)(serveStreamed(bodyStream, fault, decoded.get.map(!_)))
                             }
-                            // Unsafe: marks the connection for closure on the handler's fiber, before its completion reads the mark.
-                            // The decode is stopped before `decoded` is read: a decode that had already reached the terminal chunk stays
-                            // decoded, one still running is interrupted and the body stays owed.
-                            val settle = decoderFiber.interrupt.andThen(decoded.get).map { d =>
-                                if !d then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
-                            }
-                            Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, decoded.get.map(!_)))
                         }
                     }
                 }
             }
-        else if lookup.isStreamingRequest && request.contentLength > 0 then
+        else if streaming then
             // Content-Length streaming: the body is read from the connection as the handler pulls it, so a body larger than
             // maxContentLength streams without being held, and a handler can answer before the peer has sent all of it. Bytes past the
             // declared length are the next request's. The read position (bytes in hand, bytes still on the wire) lives in a shared
@@ -914,12 +765,12 @@ private[kyo] object UnsafeServerDispatch:
             // matching chunked bodies. While `onWire > 0`, the rest of the body is still on the connection, and a keep-alive restart
             // would read it as the next request (RFC 9112 section 9.3).
             val initialBytes = streamCtx.takeBodySpan()
-            val cl           = request.contentLength
+            val cl           = math.max(0L, request.contentLength)
             val initialPos   =
                 if initialBytes.size >= cl then
-                    if initialBytes.size > cl then streamCtx.setLeftover(initialBytes.slice(cl, initialBytes.size))
+                    if initialBytes.size > cl then streamCtx.setLeftover(initialBytes.slice(cl.toInt, initialBytes.size))
                     streamCtx.bodyComplete()
-                    BodyPosition.Ready(if initialBytes.size == cl then initialBytes else initialBytes.slice(0, cl), 0)
+                    BodyPosition.Ready(if initialBytes.size == cl then initialBytes else initialBytes.slice(0, cl.toInt), 0)
                 else BodyPosition.Ready(initialBytes, cl - initialBytes.size)
             AtomicRef.initWith[Maybe[Throwable], Unit, Async & Scope](Absent) { fault =>
                 AtomicRef.initWith[BodyPosition, Unit, Async & Scope](initialPos) { position =>
@@ -932,7 +783,7 @@ private[kyo] object UnsafeServerDispatch:
                     val settle = bodyOwed.map { owed =>
                         if owed then Sync.Unsafe.defer(streamCtx.requestConnectionClose()) else Kyo.unit
                     }
-                    Sync.ensure(settle)(serveStreamed(endpoint, captures, bodyStream, fault, bodyOwed))
+                    Sync.ensure(settle)(serveStreamed(bodyStream, fault, bodyOwed))
                 }
             }
         else
@@ -981,10 +832,17 @@ private[kyo] object UnsafeServerDispatch:
                         Sync.Unsafe.defer(writeInternalError(streamCtx))
                     )
                 case Result.Success(bodyBytes) =>
-                    serveCandidate(endpoint, captures, bodyBytes)
+                    endpoint.serveBuffered(fields, queryParam, headers, bodyBytes, path, method) match
+                        case Result.Failure(error) => writeDecodeError(streamCtx, error)
+                        case Result.Panic(t)       =>
+                            Log.error(
+                                "UnsafeServerDispatch: serve decode panic",
+                                t
+                            ).andThen(Sync.Unsafe.defer(writeInternalError(streamCtx)))
+                        case Result.Success(computation) => dispatchHandler(computation, endpoint, streamCtx, isHead, config, clock)
             }
         end if
-    end serveRequest
+    end serveMatched
 
     /** Runs the handler computation and encodes the response.
       *
@@ -1102,17 +960,7 @@ private[kyo] object UnsafeServerDispatch:
             case Result.Failure(error) =>
                 error match
                     case halt: HttpResponse.Halt =>
-                        withBodyOwedCheck(
-                            Sync.Unsafe.defer {
-                                RouteUtil.encodeHalt(halt) { (status, hdrs, haltBody) =>
-                                    val withLen = hdrs.add("Content-Length", haltBody.size)
-                                    val writer  = streamCtx.respond(status, withLen)
-                                    // Content-Length framed; write the body only for a non-HEAD response that has content.
-                                    // An empty or HEAD response is framed by its head, with no chunked terminator.
-                                    if !isHead && haltBody.size > 0 then writer.writeBody(haltBody)
-                                }
-                            }
-                        )
+                        withBodyOwedCheck(Sync.Unsafe.defer(writeHalt(streamCtx, halt, isHead)))
                     case other =>
                         isBodyFault(bodyFault, other).map { bodyFailed =>
                             if bodyFailed then answerBodyFault(streamCtx, other)
@@ -1144,55 +992,30 @@ private[kyo] object UnsafeServerDispatch:
         }
     end dispatchHandler
 
-    /** Wraps an already-buffered body in a single-pass stream so a buffered candidate advancing to a streaming candidate keeps the same
-      * once-only read semantics as a live connection stream.
-      */
-    private def singlePassStream(bytes: Span[Byte])(using Frame): Stream[Span[Byte], Async & Abort[HttpException]] < Sync =
-        if bytes.isEmpty then Stream.empty[Span[Byte]]
-        else
-            AtomicRef.init(bytes).map { remaining =>
-                Stream[Span[Byte], Async & Abort[HttpException]] {
-                    remaining.getAndSet(Span.empty).map { span =>
-                        if span.isEmpty then Kyo.unit else Emit.value(Chunk(span))
-                    }
+    /** Count only consumers suspended on the decoder, never the work they do after an emission. */
+    private def emitDecodedBody(channel: Channel[Span[Byte]], readers: AtomicInt, streamCtx: Http1StreamContext)(using
+        Frame
+    ): Unit < (Emit[Chunk[Span[Byte]]] & Async) =
+        Abort.recover[Closed](_ => Kyo.unit) {
+            Loop.forever {
+                channel.drain.map { ready =>
+                    if ready.nonEmpty then Emit.value(ready)
+                    else
+                        Sync.acquireReleaseWith(streamCtx.beginRead(readers))(_ => readers.decrementAndGet)(_ => channel.take)
+                            .map(span => Emit.value(Chunk(span)))
                 }
             }
-
-    /** Buffers a streamed request body up to `maxBytes` when a streaming candidate did not match the request path and the next candidate
-      * expects a buffered body. Fails with `HttpPayloadTooLargeException` once the body exceeds `maxBytes` so an over-limit body is not
-      * held in memory, and preserves any framing or truncation fault from `bodyStream`.
-      */
-    private def bufferStreamBody(
-        bodyStream: Stream[Span[Byte], Async & Abort[HttpException]],
-        declaredLength: Int,
-        maxBytes: Int
-    )(using Frame): Span[Byte] < (Async & Abort[HttpException]) =
-        if declaredLength > maxBytes then
-            Abort.fail(HttpPayloadTooLargeException(declaredLength.bytes, maxBytes.bytes))
-        else
-            Sync.defer(new GrowableByteBuffer).map { buf =>
-                bodyStream.foreach { span =>
-                    val nextSize = buf.size.toLong + span.size.toLong
-                    if nextSize > maxBytes.toLong then
-                        Abort.fail(HttpPayloadTooLargeException(nextSize.bytes, maxBytes.bytes))
-                    else
-                        Sync.defer {
-                            if span.nonEmpty then
-                                val arr = span.toArrayUnsafe
-                                buf.writeBytes(arr, 0, arr.length)
-                        }
-                    end if
-                }.andThen(Sync.defer(if buf.size == 0 then Span.empty[Byte] else Span.fromUnsafe(buf.toByteArray)))
-            }
+        }
+    end emitDecodedBody
 
     /** Shared read position of a streamed Content-Length request body: bytes already in hand (never past the declared length) and bytes
       * still on the wire. While a fiber reads from the connection, `Reading` serializes concurrent runs so two readers never pull from
       * the connection at once and read past the body into the next request.
       */
     private enum BodyPosition:
-        def onWire: Int
-        case Ready(inHand: Span[Byte], onWire: Int)
-        case Reading(onWire: Int, done: Promise.Unsafe[Unit, Any])
+        def onWire: Long
+        case Ready(inHand: Span[Byte], onWire: Long)
+        case Reading(onWire: Long, done: Promise.Unsafe[Unit, Any])
     end BodyPosition
 
     private object BodyPosition:
@@ -1244,7 +1067,7 @@ private[kyo] object UnsafeServerDispatch:
         streamCtx: Http1StreamContext,
         position: AtomicRef[BodyPosition],
         expected: BodyPosition,
-        onWire: Int,
+        onWire: Long,
         fault: AtomicRef[Maybe[Throwable]]
     )(using Frame): Maybe[Span[Byte]] < (Async & Abort[HttpException]) =
         // Unsafe: allocates an uninterruptible completion promise and coordinates exclusive reads from `streamCtx.bodyChannel`.
@@ -1270,7 +1093,7 @@ private[kyo] object UnsafeServerDispatch:
                                     // Unsafe: announces the wait for the idle timer and clears it on return or interruption so a
                                     // handler that cancels a body read and keeps working is not closed as a silent peer.
                                     Sync.ensure(Sync.Unsafe.defer(streamCtx.stopAwaitingPeer()))(
-                                        Sync.Unsafe.defer(streamCtx.awaitPeer()).andThen(inbound.take)
+                                        Sync.Unsafe.defer(streamCtx.awaitStreamedBody()).andThen(inbound.take)
                                     )
                             }
                         ).map {
@@ -1281,10 +1104,10 @@ private[kyo] object UnsafeServerDispatch:
                                     streamCtx.noteBodyProgress()
                                     val bodySpan =
                                         if span.size >= onWire then
-                                            if span.size > onWire then streamCtx.setLeftover(span.slice(onWire, span.size))
+                                            if span.size > onWire then streamCtx.setLeftover(span.slice(onWire.toInt, span.size))
                                             streamCtx.bodyComplete()
                                             position.unsafe.set(BodyPosition.Done)
-                                            if span.size == onWire then span else span.slice(0, onWire)
+                                            if span.size == onWire then span else span.slice(0, onWire.toInt)
                                         else
                                             position.unsafe.set(BodyPosition.Ready(Span.empty, onWire - span.size))
                                             span
@@ -1411,16 +1234,33 @@ private[kyo] object UnsafeServerDispatch:
     /** Writes the JSON error answer for `status`, with `body` as its bytes. Every error the dispatch answers on its own converges here; a
       * caller about to end the connection marks it first, so the head announces the close.
       */
-    private def writeErrorAnswer(streamCtx: Http1StreamContext, status: HttpStatus, body: Span[Byte])(using AllowUnsafe, Frame): Unit =
+    private def writeErrorAnswer(streamCtx: Http1StreamContext, status: HttpStatus, body: Span[Byte], isHead: Boolean = false)(using
+        AllowUnsafe,
+        Frame
+    ): Unit =
         val headers = HttpHeaders.empty
             .add("Content-Type", "application/json")
             .add("Content-Length", body.size)
-        streamCtx.respond(status, headers).writeBody(body)
+        val writer = streamCtx.respond(status, headers)
+        if !isHead then writer.writeBody(body)
     end writeErrorAnswer
+
+    private def writeHalt(streamCtx: Http1StreamContext, halt: HttpResponse.Halt, isHead: Boolean)(using AllowUnsafe, Frame): Unit =
+        RouteUtil.encodeHalt(halt) { (status, headers, body) =>
+            val clean  = headers.remove("Transfer-Encoding")
+            val framed = if status.forbidsContent then clean else clean.set("Content-Length", body.size.toString)
+            val writer = streamCtx.respond(status, framed)
+            if !isHead && body.nonEmpty then writer.writeBody(body)
+        }
 
     /** Write a 400 Bad Request response (e.g. missing or invalid Host header per RFC 9110 section 7.2). */
     private def writeBadRequest(streamCtx: Http1StreamContext)(using AllowUnsafe, Frame): Unit =
-        writeErrorAnswer(streamCtx, HttpStatus.BadRequest, RouteUtil.encodeErrorBody(HttpStatus.BadRequest))
+        writeErrorAnswer(
+            streamCtx,
+            HttpStatus.BadRequest,
+            RouteUtil.encodeErrorBody(HttpStatus.BadRequest),
+            streamCtx.request.method == HttpMethod.HEAD
+        )
 
     /** Answers a request the parser refused with `status`, marking the connection to close; the caller tears it down right after. */
     private def writeRefusal(streamCtx: Http1StreamContext, status: HttpStatus)(using AllowUnsafe, Frame): Unit =

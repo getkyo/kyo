@@ -18,7 +18,7 @@ private[kyo] trait StreamContext:
       * For Content-Length requests: accumulates exactly contentLength bytes from the inbound channel. For no-body requests (GET, HEAD):
       * returns immediately with an empty span.
       */
-    def readBody()(using Frame): Span[Byte] < (Async & Abort[Closed])
+    def readBody()(using Frame): Span[Byte] < (Async & Abort[Closed | HttpPayloadTooLargeException])
 
     /** Direct access to the inbound channel for streaming body reads (chunked decoding). */
     def bodyChannel: Channel.Unsafe[Span[Byte]]

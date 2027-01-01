@@ -6,11 +6,12 @@ import kyo.*
 import kyo.crypto.Sha1
 import kyo.internal.transport.*
 import kyo.internal.util.*
+import kyo.net.internal.util.GrowableByteBuffer
 import scala.annotation.tailrec
 
 /** WebSocket frame codec — pure encoding/decoding functions plus deferred I/O primitives.
   *
-  * Read path: Stream[Span[Byte], Async] -> readFrame -> (HttpWebSocket.Payload, remainingStream). Write path:
+  * Read path: Stream[Span[Byte], Async] -> readFrameWith -> (HttpWebSocket.Payload, remainingStream). Write path:
   * TransportStream.write(encodeFrameHeader + payload).
   *
   * The codec is transport-independent: it works over any TransportStream (Connection channels, test channels, etc.) and is shared between
@@ -18,35 +19,47 @@ import scala.annotation.tailrec
   *
   * Frame types (RFC 6455 §5.2): 0x0 = Continuation, 0x1 = Text, 0x2 = Binary, 0x8 = Close, 0x9 = Ping, 0xA = Pong
   *
-  * readFrame handles Ping/Pong control frames transparently (auto-pong, skip-pong) and fails with Abort[Closed] on Close frames. Fragmented
-  * messages are not reassembled — the caller receives each fragment as a separate frame.
+  * readFrameWith handles Ping/Pong control frames transparently (auto-pong, skip-pong), reassembles a fragmented message from its continuation
+  * frames (RFC 6455 §5.4), and fails with Abort[Closed] on Close frames and on frames that fail the connection.
   *
   * Server frames are unmasked (mask=false); client frames are masked (mask=true) per RFC 6455 §5.3. The shared Sha1 implementation is used
   * for accept key computation because java.security.MessageDigest is unavailable on Scala Native.
   */
 private[kyo] object WebSocketCodec:
 
-    private val Utf8     = StandardCharsets.UTF_8
-    private val WsGuid   = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-    private val OpText   = 0x1
-    private val OpBinary = 0x2
-    private val OpClose  = 0x8
-    private val OpPing   = 0x9
-    private val OpPong   = 0xa
+    private val Utf8           = StandardCharsets.UTF_8
+    private val WsGuid         = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private val OpContinuation = 0x0
+    private val OpText         = 0x1
+    private val OpBinary       = 0x2
+    private val OpClose        = 0x8
+    private val OpPing         = 0x9
+    private val OpPong         = 0xa
+
+    private val CloseProtocolError = 1002
+    private val CloseInvalidData   = 1007
+    private val CloseTooBig        = 1009
 
     case class FrameHeader(fin: Boolean, opcode: Int, masked: Boolean, payloadLen: Int)
 
+    /** What fails the connection over a frame read, with the Close code RFC 6455 section 7.4.1 names for it. */
+    final private case class ConnectionFailure(code: Int, reason: String)
+
     // ── Public API ──────────────────────────────────────────────
 
-    /** Read one complete frame in the server role: no frame-size cap, no close hook, and an unmasked auto-Pong (RFC 6455 §5.1). Handles
-      * Ping by auto-sending Pong; on a Close frame, aborts `Closed`. A client must use the full overload with `mask = true`.
+    /** Read one complete message in the server role: no size cap, no close or failure hook, and an unmasked auto-Pong (RFC 6455 §5.1).
+      * Handles Ping by auto-sending Pong; on a Close frame, aborts `Closed`. A client must use the full overload with `mask = true`.
       */
     def readFrameWith[A, S](src: Stream[Span[Byte], Async], dst: TransportStream)(
         f: (HttpWebSocket.Payload, Stream[Span[Byte], Async]) => A < S
     )(using Frame): A < (S & Async & Abort[Closed]) =
         readFrameWith(src, dst, Int.MaxValue, _ => Kyo.unit, mask = false)(f)
 
-    /** Read one complete frame; on receipt of a Close frame, invoke `onClose` with the parsed (code, reason) before aborting.
+    /** Read one complete message; on receipt of a Close frame, invoke `onClose` with the parsed (code, reason) before aborting.
+      *
+      * `maxFrameSize` bounds each data frame and the reassembled message alike. A frame that fails the connection (a protocol error, a message
+      * over the bound, text that is not UTF-8) invokes `onFail` with the Close code and reason the endpoint owes its peer, then aborts
+      * `Closed`; a stream that ends mid-frame aborts `Closed` alone, since there is no peer left to tell.
       *
       * `mask` is the caller's role (client `true` / server `false`); it governs whether the auto-Pong reply to a server Ping is masked,
       * which RFC 6455 §5.1 requires of a client.
@@ -56,30 +69,36 @@ private[kyo] object WebSocketCodec:
         dst: TransportStream,
         maxFrameSize: Int,
         onClose: ((Int, String)) => Unit < (S & Async),
-        mask: Boolean
+        mask: Boolean,
+        onFail: ((Int, String)) => Unit < (S & Async) = (_: (Int, String)) => Kyo.unit
     )(
         f: (HttpWebSocket.Payload, Stream[Span[Byte], Async]) => A < S
     )(using Frame): A < (S & Async & Abort[Closed]) =
-        Abort.recover[HttpException](_ => Abort.fail(new Closed("HttpWebSocket", summon[Frame]))) {
-            readRawFrameWith(src, maxFrameSize, expectMasked = !mask) { (opcode, payload, remaining) =>
-                opcode match
-                    case OpText   => f(HttpWebSocket.Payload.Text(new String(payload.toArrayUnsafe, Utf8)), remaining)
-                    case OpBinary => f(HttpWebSocket.Payload.Binary(payload), remaining)
-                    case OpClose  =>
-                        val (code, reason) = decodeClosePayload(payload)
-                        onClose((code, reason)).andThen(
-                            Abort.fail(new Closed("HttpWebSocket", summon[Frame], s"Close frame received: $code $reason"))
-                        )
-                    case OpPing =>
-                        writeRawFrame(dst, OpPong, payload, mask).andThen(readFrameWith(remaining, dst, maxFrameSize, onClose, mask)(f))
-                    case OpPong =>
-                        readFrameWith(remaining, dst, maxFrameSize, onClose, mask)(f)
-                    case other =>
-                        Abort.fail(new Closed("HttpWebSocket", summon[Frame], s"Unknown opcode: $other"))
-                end match
-            }
+        Sync.defer {
+            val input = new FrameInput(src)
+            readNext(input, dst, maxFrameSize, onClose, mask, onFail).map(payload => f(payload, input.remaining))
         }
     end readFrameWith
+
+    /** A session retains one cursor across messages, including all control and continuation frames. */
+    private[websocket] def readNext[S](
+        input: FrameInput,
+        dst: TransportStream,
+        maxFrameSize: Int,
+        onClose: ((Int, String)) => Unit < (S & Async),
+        mask: Boolean,
+        onFail: ((Int, String)) => Unit < (S & Async)
+    )(using Frame): HttpWebSocket.Payload < (S & Async & Abort[Closed]) =
+        Abort.runWith[HttpException | ConnectionFailure](readMessage(input, dst, maxFrameSize, onClose, mask)) {
+            case Result.Success(payload)                    => payload
+            case Result.Failure(failure: ConnectionFailure) =>
+                onFail((failure.code, failure.reason)).andThen(
+                    Abort.fail(new Closed("HttpWebSocket", summon[Frame], s"Connection failed: ${failure.code} ${failure.reason}"))
+                )
+            case Result.Failure(_) => Abort.fail(new Closed("HttpWebSocket", summon[Frame]))
+            case Result.Panic(t)   => Abort.panic(t)
+        }
+    end readNext
 
     /** Write one data frame (Text or Binary). */
     def writeFrame(dst: TransportStream, frame: HttpWebSocket.Payload, mask: Boolean)(using Frame): Unit < Async =
@@ -91,9 +110,16 @@ private[kyo] object WebSocketCodec:
         end match
     end writeFrame
 
-    /** Write a Close frame (opcode 0x8). */
+    /** Write a Close frame (opcode 0x8). The codes that only report a close (1005 no status, 1006 abnormal, 1015 TLS failure) are never
+      * sent in a Close frame (RFC 6455 section 7.4.1), so for those the frame carries no payload.
+      */
     def writeClose(dst: TransportStream, code: Int, reason: String, mask: Boolean)(using Frame): Unit < Async =
-        writeRawFrame(dst, OpClose, encodeClosePayload(code, reason), mask)
+        if code == 1005 || code == 1006 || code == 1015 then writeRawFrame(dst, OpClose, Span.empty[Byte], mask)
+        else writeRawFrame(dst, OpClose, encodeClosePayload(code, reason), mask)
+
+    /** Write an empty Ping frame (opcode 0x9), the keep-alive of `HttpWebSocket.Config.autoPingInterval`. */
+    def writePing(dst: TransportStream, mask: Boolean)(using Frame): Unit < Async =
+        writeRawFrame(dst, OpPing, Span.empty[Byte], mask)
 
     /** Closes a session's frame channel without losing what is in it: puts are refused at once, and its taker still receives every frame
       * already queued before a take fails with `Closed`. `closeDiscard` would drop frames put just before a close, which a peer sees as
@@ -103,8 +129,24 @@ private[kyo] object WebSocketCodec:
         // Unsafe: the drain is not awaited, because the closing side must not wait on a taker that may never take.
         Sync.Unsafe.defer(discard(channel.unsafe.closeAwaitEmpty()))
 
+    /** RFC 6455 section 4.2.1 requires a single base64-encoded 16-byte nonce. */
+    private[kyo] def validKey(headers: HttpHeaders): Boolean =
+        val keys = headers.getAll("Sec-WebSocket-Key")
+        keys.size == 1 && {
+            val key = keys.head
+            key.length == 24 && key.endsWith("==") && key.take(22).forall(c =>
+                c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/'
+            )
+        }
+    end validKey
+
     /** Server: validate upgrade headers, write 101 response. */
-    def acceptUpgrade(dst: TransportStream, headers: HttpHeaders, config: HttpWebSocket.Config)(using
+    def acceptUpgrade(
+        dst: TransportStream,
+        headers: HttpHeaders,
+        config: HttpWebSocket.Config,
+        extra: HttpHeaders = HttpHeaders.empty
+    )(using
         Frame
     ): Unit < (Async & Abort[HttpException]) =
         headers.get("Sec-WebSocket-Key") match
@@ -136,6 +178,13 @@ private[kyo] object WebSocketCodec:
                                 end match
                             case Absent => ()
                     end if
+                    // The codec owns negotiation and framing. Only ordinary, validated filter headers may be added.
+                    extra.foreach { (name, value) =>
+                        if !name.equalsIgnoreCase("Upgrade") && !name.equalsIgnoreCase("Connection") &&
+                            !name.equalsIgnoreCase("Content-Length") && !name.equalsIgnoreCase("Transfer-Encoding") &&
+                            !name.regionMatches(true, 0, "Sec-WebSocket-", 0, 14)
+                        then discard(response.append(name).append(": ").append(value).append("\r\n"))
+                    }
                     discard(response.append("\r\n"))
                     dst.write(Span.fromUnsafe(response.toString.getBytes(Utf8)))
                 }
@@ -283,32 +332,32 @@ private[kyo] object WebSocketCodec:
             applyMask(0)
             Span.fromUnsafe(result)
 
-    private[internal] def encodeFrameHeader(opcode: Int, length: Long, mask: Boolean): Span[Byte] =
-        val b0        = (0x80 | opcode).toByte // FIN + opcode
-        val maskBit   = if mask then 0x80 else 0
-        val headerBuf = new java.io.ByteArrayOutputStream(14)
-        if length < 126 then
-            headerBuf.write(b0.toInt)
-            headerBuf.write((maskBit | length.toInt).toByte.toInt)
-        else if length <= 0xffff then
-            headerBuf.write(b0.toInt)
-            headerBuf.write((maskBit | 126).toByte.toInt)
-            headerBuf.write((length >> 8).toInt & 0xff)
-            headerBuf.write(length.toInt & 0xff)
-        else
-            headerBuf.write(b0.toInt)
-            headerBuf.write((maskBit | 127).toByte.toInt)
-            @tailrec def writeShifted(shift: Int): Unit =
-                if shift >= 0 then
-                    headerBuf.write((length >> shift).toInt & 0xff)
-                    writeShifted(shift - 8)
-            writeShifted(56)
-        end if
+    private def headerSize(length: Long, mask: Boolean): Int =
+        (if length < 126 then 2 else if length <= 65535 then 4 else 10) + (if mask then 4 else 0)
+
+    private def writeHeader(frame: Array[Byte], opcode: Int, length: Long, mask: Boolean): Unit =
+        val maskBit = if mask then 128 else 0
+        val ext     = if length < 126 then 0 else if length <= 65535 then 2 else 8
+        frame(0) = (128 | opcode).toByte
+        frame(1) = (maskBit | (if ext == 0 then length.toInt else if ext == 2 then 126 else 127)).toByte
+        @tailrec def writeLength(i: Int): Unit =
+            if i < ext then
+                frame(2 + i) = (length >>> ((ext - 1 - i) * 8)).toByte
+                writeLength(i + 1)
+        writeLength(0)
         if mask then
-            val key = randomBytes(4)
-            headerBuf.write(key, 0, 4)
+            val key = java.util.concurrent.ThreadLocalRandom.current().nextInt()
+            frame(2 + ext) = key.toByte
+            frame(3 + ext) = (key >>> 8).toByte
+            frame(4 + ext) = (key >>> 16).toByte
+            frame(5 + ext) = (key >>> 24).toByte
         end if
-        Span.fromUnsafe(headerBuf.toByteArray)
+    end writeHeader
+
+    private[internal] def encodeFrameHeader(opcode: Int, length: Long, mask: Boolean): Span[Byte] =
+        val frame = new Array[Byte](headerSize(length, mask))
+        writeHeader(frame, opcode, length, mask)
+        Span.fromUnsafe(frame)
     end encodeFrameHeader
 
     /** The status code of an HTTP/1.x status line (RFC 9112 section 4: version, SP, three digits, SP), or `Absent` when the answer does
@@ -362,10 +411,13 @@ private[kyo] object WebSocketCodec:
             (code, reason)
     end decodeClosePayload
 
+    /** A Close payload: the code, then as much of the reason as fits in 123 bytes, cut on a character boundary so it stays UTF-8. */
     private[internal] def encodeClosePayload(code: Int, reason: String): Span[Byte] =
-        val reasonBytes  = reason.getBytes(Utf8)
-        val maxReasonLen = 123 // 125 - 2 for code
-        val truncatedLen = math.min(reasonBytes.length, maxReasonLen)
+        val reasonBytes                      = reason.getBytes(Utf8)
+        val maxReasonLen                     = 123 // 125 - 2 for code
+        @tailrec def boundary(len: Int): Int =
+            if len < reasonBytes.length && len > 0 && (reasonBytes(len) & 0xc0) == 0x80 then boundary(len - 1) else len
+        val truncatedLen = boundary(math.min(reasonBytes.length, maxReasonLen))
         val payload      = new Array[Byte](2 + truncatedLen)
         payload(0) = ((code >> 8) & 0xff).toByte
         payload(1) = (code & 0xff).toByte
@@ -374,66 +426,207 @@ private[kyo] object WebSocketCodec:
         Span.fromUnsafe(payload)
     end encodeClosePayload
 
-    // ── Internal I/O ────────────────────────────────────────────
+    // Internal I/O
 
-    /** Read a single raw frame (handles extended length + masking). */
-    private inline def readRawFrameWith[A, S2](src: Stream[Span[Byte], Async], maxFrameSize: Int, expectMasked: Boolean)(
-        inline f: (Int, Span[Byte], Stream[Span[Byte], Async]) => A < S2
-    )(using inline frame: Frame): A < (S2 & Async & Abort[HttpException]) =
-        ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, src, 2) { (header, rem1) =>
+    /** The (code, reason) of a received Close frame's payload, or the failure it is: a one-byte payload or a code no endpoint sends is a
+      * protocol error, and a reason that is not UTF-8 is invalid data (RFC 6455 sections 5.5.1, 7.4 and 8.1).
+      */
+    private def closeStatus(payload: Span[Byte]): Result[ConnectionFailure, (Int, String)] =
+        if payload.size == 1 then Result.fail(ConnectionFailure(CloseProtocolError, "Close frame payload of one byte"))
+        else
+            val (code, reason) = decodeClosePayload(payload)
+            if payload.size >= 2 && !receivableCloseCode(code) then Result.fail(ConnectionFailure(CloseProtocolError, s"Close code $code"))
+            else if payload.size > 2 && !isUtf8(payload.toArrayUnsafe, 2, payload.size) then
+                Result.fail(ConnectionFailure(CloseInvalidData, "Close reason is not UTF-8"))
+            else Result.succeed((code, reason))
+            end if
+
+    /** Whether a peer may send `code` in a Close frame: the codes RFC 6455 section 7.4.1 defines for use in one, those registered since
+      * (1012 to 1014), and the ranges for libraries (3000 to 3999) and applications (4000 to 4999).
+      */
+    private def receivableCloseCode(code: Int): Boolean =
+        (code >= 1000 && code <= 1003) ||
+            (code >= 1007 && code <= 1014) ||
+            (code >= 3000 && code <= 4999)
+
+    /** Whether `bytes` from `from` are well-formed UTF-8 (RFC 3629): no overlong form, no surrogate, nothing past U+10FFFF. */
+    private def isUtf8(bytes: Array[Byte], from: Int, until: Int): Boolean =
+        def continuation(i: Int, lo: Int = 0x80, hi: Int = 0xbf): Boolean =
+            i < until && (bytes(i) & 0xff) >= lo && (bytes(i) & 0xff) <= hi
+        @tailrec def loop(i: Int): Boolean =
+            if i >= until then true
+            else
+                val b = bytes(i) & 0xff
+                if b < 0x80 then loop(i + 1)
+                else if b >= 0xc2 && b <= 0xdf then continuation(i + 1) && loop(i + 2)
+                else if b >= 0xe0 && b <= 0xef then
+                    val lo = if b == 0xe0 then 0xa0 else 0x80
+                    val hi = if b == 0xed then 0x9f else 0xbf
+                    continuation(i + 1, lo, hi) && continuation(i + 2) && loop(i + 3)
+                else if b >= 0xf0 && b <= 0xf4 then
+                    val lo = if b == 0xf0 then 0x90 else 0x80
+                    val hi = if b == 0xf4 then 0x8f else 0xbf
+                    continuation(i + 1, lo, hi) && continuation(i + 2) && continuation(i + 3) && loop(i + 4)
+                else false
+                end if
+        loop(from)
+    end isUtf8
+
+    private def message(opcode: Int, bytes: Array[Byte], size: Int)(using Frame): HttpWebSocket.Payload < Abort[ConnectionFailure] =
+        if opcode == OpBinary then
+            val payload = if size == bytes.length then bytes else java.util.Arrays.copyOf(bytes, size)
+            HttpWebSocket.Payload.Binary(Span.fromUnsafe(payload))
+        else if isUtf8(bytes, 0, size) then HttpWebSocket.Payload.Text(new String(bytes, 0, size, Utf8))
+        else Abort.fail(ConnectionFailure(CloseInvalidData, "text message is not UTF-8"))
+
+    /** Owned by the reader fiber. Slicing the unread tail after every header, mask and payload copies a coalesced
+      * read quadratically. Keep an offset instead, copying only consumed pieces and joining split fields once.
+      */
+    final private[websocket] class FrameInput(private var stream: Stream[Span[Byte], Async]):
+        private var bytes  = Span.empty[Byte]
+        private var offset = 0
+
+        def remaining(using Frame): Stream[Span[Byte], Async] =
+            if offset == bytes.size then stream else Stream.init(Seq(bytes.drop(offset))).concat(stream)
+
+        private def take(n: Int): Span[Byte] =
+            val start = offset
+            offset += n
+            if start == 0 && n == bytes.size then bytes else bytes.slice(start, offset)
+        end take
+
+        def read(n: Int)(using Frame): Span[Byte] < (Async & Abort[HttpException]) =
+            if n == 0 then Span.empty[Byte]
+            else if n <= bytes.size - offset then take(n)
+            else
+                Loop(Chunk.empty[Span[Byte]], n) { (pieces, needed) =>
+                    val available = bytes.size - offset
+                    if available >= needed then
+                        val last = take(needed)
+                        Loop.done(if pieces.isEmpty then last else Span.concat(pieces.append(last).toSeq*))
+                    else
+                        val next = if available == 0 then pieces else pieces.append(take(available))
+                        stream.splitAt(1).map { (chunk, rest) =>
+                            if chunk.isEmpty then
+                                Abort.fail(HttpConnectionClosedException(HttpConnectionClosedException.Phase.BodyTruncated))
+                            else
+                                stream = rest
+                                bytes = chunk(0)
+                                offset = 0
+                                Loop.continue(next, needed - available)
+                        }
+                    end if
+                }
+        end read
+    end FrameInput
+
+    /** Reads frames until one completes a message, answering Pings and skipping Pongs met on the way, inside a fragmented message too
+      * (RFC 6455 section 5.4). The state carried between frames is the opcode of the message in progress (`OpContinuation` for none), its
+      * accumulated payload and the remaining budget. Empty continuations retain no storage.
+      */
+    private def readMessage[S](
+        input: FrameInput,
+        dst: TransportStream,
+        maxFrameSize: Int,
+        onClose: ((Int, String)) => Unit < (S & Async),
+        mask: Boolean
+    )(using
+        Frame
+    ): HttpWebSocket.Payload < (S & Async & Abort[Closed | HttpException | ConnectionFailure]) =
+        Loop(OpContinuation, Maybe.empty[GrowableByteBuffer], maxFrameSize) { (messageOpcode, fragments, budget) =>
+            val inMessage = messageOpcode != OpContinuation
+            readRawFrameWith(input, budget, inMessage, expectMasked = !mask) { (fin, opcode, payload) =>
+                opcode match
+                    case OpPing =>
+                        writeRawFrame(dst, OpPong, payload, mask).andThen(Loop.continue(messageOpcode, fragments, budget))
+                    case OpPong =>
+                        Loop.continue(messageOpcode, fragments, budget)
+                    case OpClose =>
+                        closeStatus(payload) match
+                            case Result.Success((code, reason)) =>
+                                onClose((code, reason)).andThen(
+                                    Abort.fail(new Closed("HttpWebSocket", summon[Frame], s"Close frame received: $code $reason"))
+                                )
+                            case Result.Failure(failure) => Abort.fail(failure)
+                            case Result.Panic(t)         => Abort.panic(t)
+                    case OpText | OpBinary =>
+                        if fin then message(opcode, payload.toArrayUnsafe, payload.size).map(Loop.done(_))
+                        else
+                            val buffer = new GrowableByteBuffer(payload.size)
+                            buffer.writeBytes(payload.toArrayUnsafe, 0, payload.size)
+                            Loop.continue(opcode, Present(buffer), budget - payload.size)
+                    case OpContinuation =>
+                        fragments match
+                            case Absent =>
+                                Abort.fail(ConnectionFailure(CloseProtocolError, "continuation frame outside a fragmented message"))
+                            case Present(buffer) =>
+                                buffer.writeBytes(payload.toArrayUnsafe, 0, payload.size)
+                                if fin then message(messageOpcode, buffer.array, buffer.size).map(Loop.done(_))
+                                else Loop.continue(messageOpcode, fragments, budget - payload.size)
+                    case other =>
+                        Abort.fail(ConnectionFailure(CloseProtocolError, s"unknown opcode $other"))
+                end match
+            }
+        }
+    end readMessage
+
+    /** Read a single raw frame (handles extended length + masking). A data frame is bounded by `dataLimit`, what is left of the bound on
+      * its message; a control frame only by the 125 bytes RFC 6455 section 5.5 allows it, so a small message bound never refuses a Ping.
+      */
+    private inline def readRawFrameWith[A, S2](
+        input: FrameInput,
+        dataLimit: Int,
+        inMessage: Boolean,
+        expectMasked: Boolean
+    )(
+        inline f: (Boolean, Int, Span[Byte]) => A < S2
+    )(using inline frame: Frame): A < (S2 & Async & Abort[HttpException | ConnectionFailure]) =
+        input.read(2).map { header =>
             val fh          = parseFrameHeader(header(0), header(1))
             val payloadLen  = fh.payloadLen
             val extLenBytes = if payloadLen == 126 then 2 else if payloadLen == 127 then 8 else 0
             val isControl   = fh.opcode >= OpClose
+            val limit       = if isControl then 125 else dataLimit
 
-            if fh.masked != expectMasked then
+            if (header(0) & 0x70) != 0 then
+                // No extension is negotiated, so every reserved bit must be clear (RFC 6455 section 5.2).
+                Abort.fail(ConnectionFailure(CloseProtocolError, "reserved bit set with no extension negotiated"))
+            else if fh.masked != expectMasked then
                 // A server MUST receive masked frames and a client MUST receive unmasked ones (RFC 6455 section 5.1);
                 // the wrong masking direction is a protocol violation and (server side) a smuggling lever.
-                Abort.fail(HttpProtocolException("HttpWebSocket frame masking violates role (RFC 6455 section 5.1)"))
+                Abort.fail(ConnectionFailure(CloseProtocolError, "frame masking violates role"))
+            else if fh.opcode == OpContinuation && !inMessage then
+                Abort.fail(ConnectionFailure(CloseProtocolError, "continuation frame outside a fragmented message"))
+            else if (fh.opcode == OpText || fh.opcode == OpBinary) && inMessage then
+                Abort.fail(ConnectionFailure(CloseProtocolError, "data frame inside a fragmented message"))
+            else if (fh.opcode > OpBinary && fh.opcode < OpClose) || fh.opcode > OpPong then
+                Abort.fail(ConnectionFailure(CloseProtocolError, s"unknown opcode ${fh.opcode}"))
             else if isControl && payloadLen > 125 then
                 // A control frame's payload MUST be <= 125 bytes, so its length is never the 126/127 extended form
                 // (RFC 6455 section 5.5).
-                Abort.fail(HttpProtocolException("HttpWebSocket control frame payload exceeds 125 bytes (RFC 6455 section 5.5)"))
+                Abort.fail(ConnectionFailure(CloseProtocolError, "control frame payload exceeds 125 bytes"))
             else if isControl && !fh.fin then
                 // A control frame MUST NOT be fragmented (RFC 6455 section 5.5).
-                Abort.fail(HttpProtocolException("HttpWebSocket control frame is fragmented (RFC 6455 section 5.5)"))
-            else if extLenBytes == 0 then
-                val actualLen = payloadLen.toLong
-                if actualLen > maxFrameSize.toLong then
-                    Abort.fail(HttpProtocolException("HttpWebSocket frame exceeds max frame size"))
-                else if fh.masked then
-                    ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, rem1, 4) { (maskKey, rem2) =>
-                        ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, rem2, actualLen.toInt) {
-                            (payload, rem3) =>
-                                f(fh.opcode, unmask(payload, maskKey), rem3)
-                        }
-                    }
-                else
-                    ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, rem1, actualLen.toInt) { (payload, rem2) =>
-                        f(fh.opcode, payload, rem2)
-                    }
-                end if
+                Abort.fail(ConnectionFailure(CloseProtocolError, "control frame is fragmented"))
             else
-                ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, rem1, extLenBytes) { (ext, rem2) =>
+                input.read(extLenBytes).map { ext =>
                     val actualLen =
-                        if extLenBytes == 2 then ((ext(0) & 0xff) << 8) | (ext(1) & 0xff).toLong
+                        if extLenBytes == 0 then payloadLen.toLong
+                        else if extLenBytes == 2 then ((ext(0) & 0xff) << 8) | (ext(1) & 0xff).toLong
                         else
                             @tailrec def readLong(i: Int, acc: Long): Long =
                                 if i >= 8 then acc else readLong(i + 1, (acc << 8) | (ext(i) & 0xff))
                             readLong(0, 0L)
-                    if actualLen < 0 || actualLen > maxFrameSize.toLong || actualLen > Int.MaxValue.toLong then
-                        Abort.fail(HttpProtocolException("HttpWebSocket frame exceeds max frame size"))
-                    else if fh.masked then
-                        ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, rem2, 4) { (maskKey, rem3) =>
-                            ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, rem3, actualLen.toInt) {
-                                (payload, rem4) =>
-                                    f(fh.opcode, unmask(payload, maskKey), rem4)
-                            }
-                        }
+                    if actualLen < 0 then
+                        // The most significant bit of a 64-bit length MUST be 0 (RFC 6455 section 5.2).
+                        Abort.fail(ConnectionFailure(CloseProtocolError, "frame length has its most significant bit set"))
+                    else if actualLen > limit.toLong then
+                        Abort.fail(ConnectionFailure(CloseTooBig, "message exceeds max frame size"))
                     else
-                        ByteStream.readExactWith(HttpConnectionClosedException.Phase.BodyTruncated, rem2, actualLen.toInt) {
-                            (payload, rem3) =>
-                                f(fh.opcode, payload, rem3)
+                        input.read(if fh.masked then 4 else 0).map { maskKey =>
+                            input.read(actualLen.toInt).map { payload =>
+                                f(fh.fin, fh.opcode, if fh.masked then unmask(payload, maskKey) else payload)
+                            }
                         }
                     end if
                 }
@@ -441,22 +634,27 @@ private[kyo] object WebSocketCodec:
         }
     end readRawFrameWith
 
-    /** Write a raw frame with header + optional masking. */
+    /** Write a raw frame with header + optional masking, as one write: a frame is never split around another writer's (see
+      * `TransportStream.write`).
+      */
     private def writeRawFrame(dst: TransportStream, opcode: Int, payload: Span[Byte], mask: Boolean)(using Frame): Unit < Async =
-        val header = encodeFrameHeader(opcode, payload.size.toLong, mask)
+        dst.write(encodeFrame(opcode, payload, mask))
+
+    /** A whole frame: its header, then its payload, masked with the header's key when `mask`. */
+    private[internal] def encodeFrame(opcode: Int, payload: Span[Byte], mask: Boolean): Span[Byte] =
+        val size  = headerSize(payload.size.toLong, mask)
+        val frame = new Array[Byte](size + payload.size)
+        writeHeader(frame, opcode, payload.size.toLong, mask)
         if mask then
-            // Extract mask key from last 4 bytes of header, apply to payload
-            val maskKey = header.slice(header.size - 4, header.size)
-            val masked  = unmask(payload, maskKey) // XOR is symmetric
-            dst.write(header).andThen(
-                if masked.isEmpty then Kyo.unit else dst.write(masked)
-            )
-        else
-            dst.write(header).andThen(
-                if payload.isEmpty then Kyo.unit else dst.write(payload)
-            )
+            @tailrec def copyMasked(i: Int): Unit =
+                if i < payload.size then
+                    frame(size + i) = (payload(i) ^ frame(size - 4 + i % 4)).toByte
+                    copyMasked(i + 1)
+            copyMasked(0)
+        else discard(payload.copyToArray(frame, size))
         end if
-    end writeRawFrame
+        Span.fromUnsafe(frame)
+    end encodeFrame
 
     private def randomBytes(n: Int): Array[Byte] =
         val bytes = new Array[Byte](n)

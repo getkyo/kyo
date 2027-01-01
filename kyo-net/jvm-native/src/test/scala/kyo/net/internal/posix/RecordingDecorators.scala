@@ -1126,3 +1126,35 @@ final class RecordingIoDriver(real: IoDriver[PosixHandle]) extends IoDriver[Posi
     end close
 
 end RecordingIoDriver
+
+/** Pass-through TLS engine: the wire bytes ARE the plaintext, so a peer read can assert exact equality. `writePlain` stages the whole
+  * plaintext and reports it consumed; `drainCiphertext` hands those staged bytes back once and then reports 0, so `encryptPlaintext`'s drain
+  * loop terminates after one record.
+  */
+final private[posix] class PassThroughEngine extends TlsEngine:
+    private var staged: Array[Byte] = Array.emptyByteArray
+
+    override def writePlain(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int =
+        staged = Array.tabulate[Byte](len)(i => buf.get(i))
+        len
+
+    override def drainCiphertext(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int =
+        val n = math.min(len, staged.length)
+        var i = 0
+        while i < n do
+            buf.set(i, staged(i))
+            i += 1
+        end while
+        staged = Array.emptyByteArray
+        n
+    end drainCiphertext
+
+    override def handshakeStep()(using AllowUnsafe): Int                             = 1
+    override def feedCiphertext(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int = 0
+    override def readPlain(buf: Buffer[Byte], len: Int)(using AllowUnsafe): Int      = 0
+    override def hasBufferedPlaintext(using AllowUnsafe): Boolean                    = false
+    override def readBuffered()(using AllowUnsafe): Span[Byte]                       = Span.empty
+    override def serverEndPointHash()(using AllowUnsafe): Maybe[Span[Byte]]          = Absent
+    override def shutdownStep()(using AllowUnsafe): Int                              = 0
+    override def free()(using AllowUnsafe): Unit                                     = ()
+end PassThroughEngine

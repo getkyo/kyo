@@ -17,7 +17,7 @@ object StubConnection:
         import AllowUnsafe.embrace.danger
         val _inbound: Channel.Unsafe[Span[Byte]]  = Channel.Unsafe.init[Span[Byte]](capacity = 1024)
         val _outbound: Channel.Unsafe[Span[Byte]] = Channel.Unsafe.init[Span[Byte]](capacity = 1024)
-        val closing                               = Promise.Unsafe.init[Unit, Any]()
+        val closing                               = Promise.Unsafe.initUninterruptible[Unit, Any]()
         new Connection:
             def inbound: Channel.Unsafe[Span[Byte]]     = _inbound
             def outbound: Channel.Unsafe[Span[Byte]]    = _outbound
@@ -27,7 +27,9 @@ object StubConnection:
                 discard(_outbound.close())
                 closing.completeDiscard(Result.succeed(()))
             end close
-            private[kyo] def onClosing: Fiber.Unsafe[Unit, Any] =
+            def released(using AllowUnsafe): Fiber.Unsafe[Unit, Any] = closing
+            def abort()(using AllowUnsafe, Frame): Unit              = close()
+            private[kyo] def onClosing: Fiber.Unsafe[Unit, Any]      =
                 closing
             def detachForUpgrade()(using AllowUnsafe, Frame): Fiber.Unsafe[Maybe[Chunk[Span[Byte]]], Any] =
                 Fiber.Unsafe.fromResult(Result.succeed(Maybe.Absent))

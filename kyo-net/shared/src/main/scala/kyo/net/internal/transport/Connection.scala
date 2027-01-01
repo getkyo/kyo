@@ -35,7 +35,7 @@ final private[kyo] class Connection[Handle] private (
     private val readPump: ReadPump[Handle],
     private val writePump: WritePump[Handle],
     private val state: AtomicRef.Unsafe[Connection.State],
-    private val closeFn: () => Unit,
+    private val releasePromise: Promise.Unsafe[Unit, Any],
     private val closingPromise: Promise.Unsafe[Unit, Any],
     private val upgradeClaimed: AtomicBoolean.Unsafe,
     private val canRelease: () => Boolean,
@@ -146,30 +146,75 @@ final private[kyo] class Connection[Handle] private (
     /** Check if connection is still open. */
     def isOpen(using AllowUnsafe): Boolean = state.get().isOpen
 
-    private[kyo] def isReleased(using AllowUnsafe): Boolean = teardown.get() == Connection.Teardown.Released
+    private[kyo] def isReleased(using AllowUnsafe): Boolean = releasePromise.done()
+
+    def released(using AllowUnsafe): Fiber.Unsafe[Unit, Any] = releasePromise
 
     private[kyo] def writeState(using AllowUnsafe): WriteState = writePump.current
 
-    /** Close the connection. Closes channels and handle. Idempotent.
-      *
-      * While the connection is `Upgrading` the close is routed to the in-flight upgrade instead (see [[upgradeAbandon]]): the fd belongs to that
-      * upgrade, so `closeFn` deliberately cannot take it, and the upgrade's own owner is the only place that knows how to release everything it
-      * holds (the fd, and the TLS engine where the transport owns one).
-      */
+    // Only an explicit owner close may abandon STARTTLS. The pump callbacks run during detach as well.
     def close()(using AllowUnsafe, Frame): Unit =
-        closeFn()
-        // The Upgrading arm lives HERE and not in closeFn, and the distinction is load-bearing: closeFn is also what the plaintext pumps re-enter
-        // as `detachForUpgrade` tears them down (it closes their channels, so each pump's teardown calls closeFn), so abandoning the upgrade from
-        // closeFn would kill every upgrade at its first step. The pumps only ever call closeFn, never close(), so reaching this line means the
-        // connection's OWNER asked to close, which for a detached connection means abandoning the upgrade it was detached for.
-        //
-        // Without this routing an abandoned upgrade's fd is reachable by NO closer: closeFn cannot take an Upgrading fd (by design), the pumps
-        // that would otherwise observe the peer's FIN were torn down by the detach, and the transport's own shutdown sweep never runs on the
-        // process-shared transport (a process-lifetime singleton that is never closed). The fd then sits open forever, and once the peer FINs it
-        // sits in CLOSE_WAIT: FIN received, none ever sent.
-        if state.get() == Connection.State.Upgrading then
-            upgradeAbandon.foreach(abandon => abandon())
+        beginClose(abortive = false)
+        if state.get() == Connection.State.Upgrading then upgradeAbandon.foreach(abandon => abandon())
     end close
+
+    def abort()(using AllowUnsafe, Frame): Unit =
+        beginClose(abortive = true)
+        if state.get() == Connection.State.Upgrading then upgradeAbandon.foreach(abandon => abandon())
+    end abort
+
+    private def beginClose(abortive: Boolean)(using AllowUnsafe, Frame): Unit =
+        val started = state.compareAndSet(Connection.State.Established, Connection.State.Closing)
+        if started || state.compareAndSet(Connection.State.Created, Connection.State.Closing) then
+            // Closing inbound for writes preserves any bytes staged before EOF. Its consumer never gates socket release.
+            closingPromise.completeUnitDiscard()
+            discard(inbound.closeAwaitEmpty())
+            if abortive then forceRelease()
+            else
+                discard(teardown.compareAndSet(Connection.Teardown.Live, Connection.Teardown.ReleaseRequested))
+                discard(outbound.closeAwaitEmpty())
+                // A take can already own the last span before its callback changes Idle to Flushing. Only TornDown
+                // proves the write pump has finished. A connection closed before start has no pump to wait for.
+                if !started || writePump.current == WriteState.TornDown then finishWrites()
+                if closeFlushGrace.isFinite && draining then armCloseFlushGrace(writePump.current, driver.pendingWriteBytes(handle))
+            end if
+        else if state.get() == Connection.State.Closing then
+            if abortive then forceRelease()
+            else if writePump.current == WriteState.TornDown then finishWrites()
+            else releaseHandle()
+        end if
+    end beginClose
+
+    private def finishWrites()(using AllowUnsafe, Frame): Unit =
+        if teardown.compareAndSet(Connection.Teardown.ReleaseRequested, Connection.Teardown.Draining) then
+            driver.awaitWriteDrain(
+                handle,
+                () =>
+                    if teardown.compareAndSet(Connection.Teardown.Draining, Connection.Teardown.AwaitingInFlight) then
+                        disarmCloseFlushGrace()
+                        releaseHandle()
+            )
+        else releaseHandle()
+    end finishWrites
+
+    private def draining(using AllowUnsafe): Boolean =
+        teardown.get() match
+            case Connection.Teardown.ReleaseRequested | Connection.Teardown.Draining => true
+            case _                                                                   => false
+
+    private def forceRelease()(using AllowUnsafe, Frame): Unit =
+        import Connection.Teardown
+        // Live is possible when an abort races the winner of the lifecycle CAS, before it publishes ReleaseRequested.
+        if teardown.compareAndSet(Teardown.Live, Teardown.Aborting) ||
+            teardown.compareAndSet(Teardown.ReleaseRequested, Teardown.Aborting) ||
+            teardown.compareAndSet(Teardown.Draining, Teardown.Aborting) ||
+            teardown.compareAndSet(Teardown.AwaitingInFlight, Teardown.Aborting)
+        then
+            discard(outbound.close())
+            disarmCloseFlushGrace()
+        end if
+        releaseHandle()
+    end forceRelease
 
     /** Upgrade this connection to TLS via the transport-provided upgrade function.
       *
@@ -223,52 +268,49 @@ final private[kyo] class Connection[Handle] private (
             // driver.cancel so a driver can keep its transport registration for the upgrade: the NIO driver keeps the SelectionKey (avoiding a
             // cancel+re-register race), while other drivers fall back to cancel. Intentionally does NOT call driver.closeHandle so the fd stays open.
             driver.detachForUpgrade(handle)
+            releasePromise.completeUnitDiscard()
             buffered.map(_.map(Chunk.from(_)))
         else Fiber.Unsafe.fromResult(Result.succeed(Absent))
         end if
     end detachForUpgrade
 
-    /** Bounds a close's outbound flush ([[kyo.net.NetConfig.closeFlushGrace]]). A peer that has stopped reading never lets the WritePump
-      * finish, so its re-entry into `closeFn` never comes and the fd is held for the life of the process. Each expiry compares the pump's
-      * state with the one the window started from: the same parked instance means a whole window without one byte written, and the handle
-      * is released with the unwritten tail dropped. Any write re-arms, so a slow peer that keeps reading is never cut. Releasing cancels the
-      * driver registration, which fails the parked writable and tears the pump down.
-      */
-    private def armCloseFlushGrace(seen: WriteState)(using AllowUnsafe, Frame): Unit =
+    /** A parked pump or a driver tail can be the last outstanding write. Progress on either renews the window. */
+    private def armCloseFlushGrace(seen: WriteState, pending: Int)(using AllowUnsafe, Frame): Unit =
         val timer = clock.unsafe.sleep(closeFlushGrace)
         closeFlushTimer = Present(timer)
         timer.onComplete { _ =>
-            if teardown.get() == Connection.Teardown.ReleaseRequested then
-                val now     = writePump.current
-                val stalled = now.eq(seen) &&
+            if draining then
+                val now       = writePump.current
+                val remaining = driver.pendingWriteBytes(handle)
+                val stalled   = now.eq(seen) && remaining == pending &&
                     (now match
-                        case WriteState.AwaitingWritable(_, _) | WriteState.Backpressured(_, _) => true
-                        case _                                                                  => false)
-                if !stalled then armCloseFlushGrace(now)
-                else if teardown.compareAndSet(Connection.Teardown.ReleaseRequested, Connection.Teardown.AwaitingInFlight) then
+                        case WriteState.AwaitingWritable(_, _) | WriteState.Backpressured(_, _) | WriteState.TornDown => true
+                        case _                                                                                        => false)
+                if stalled then
                     Log.live.unsafe.debug(
-                        s"close flush grace (${closeFlushGrace.show}) elapsed with no write progress on ${driver.handleLabel(handle)}; releasing"
+                        s"close flush grace (${closeFlushGrace.show}) elapsed with no write progress on ${driver.handleLabel(handle)}, aborting"
                     )
-                    releaseHandle()
+                    forceRelease()
+                else armCloseFlushGrace(now, remaining)
                 end if
         }
-        // Publish-then-recheck: a flush that finished between the arm and the publish disarmed the previous timer, not this one.
-        if teardown.get() != Connection.Teardown.ReleaseRequested then disarmCloseFlushGrace()
+        if !draining then disarmCloseFlushGrace()
     end armCloseFlushGrace
 
     private def disarmCloseFlushGrace()(using allow: AllowUnsafe, frame: Frame): Unit =
         closeFlushTimer.foreach(t => discard(t.interruptDiscard(Result.Panic(Interrupted(frame, "close flush finished")))))
 
     private def releaseHandle()(using AllowUnsafe, Frame): Unit =
-        if canRelease() && teardown.compareAndSet(Connection.Teardown.AwaitingInFlight, Connection.Teardown.Released) then
-            // Reflect the lifecycle terminal too, so isOpen reads Closed; the Released CAS above is the exactly-once gate, not this.
-            discard(state.compareAndSet(Connection.State.Closing, Connection.State.Closed))
-            driver.cancel(handle)
-            driver.closeHandle(handle)
-            // Notify the owning transport that this connection's handle is gone, so it drops the connection from its open-connection
-            // registry. A connection that is never torn down (its peer FIN never arrives, its handler never closes it) stays registered, so
-            // the transport's close() can close it explicitly instead of leaking its fd past the pool teardown.
+        import Connection.Teardown
+        val phase = teardown.get()
+        if (phase == Teardown.Aborting || phase == Teardown.AwaitingInFlight) && canRelease() &&
+            teardown.compareAndSet(phase, Teardown.Released)
+        then
+            state.set(Connection.State.Closed)
+            driver.closeConnection(handle, phase == Teardown.Aborting, releasePromise)
             onClose()
+        end if
+    end releaseHandle
 
 end Connection
 
@@ -308,42 +350,14 @@ private[kyo] object Connection:
             case Upgrading | Closing | Closed => false
     end State
 
-    /** The named teardown state of a connection, advanced by single-CAS transitions and gated by a
-      * per-backend "can I release now?" predicate.
-      *
-      * Unifies the four per-backend exactly-once teardown dances into one machine: the fd is closed
-      * exactly once and resources are freed exactly once, by whichever carrier observes the predicate
-      * true with the close requested. The predicate is injected per backend (io_uring in-flight count
-      * == 0; poller guard holders == 0; NIO key flushed; JS destroyed), the Go increfAndClose /
-      * decref-to-zero and Netty DelayedClose/canCloseNow shape.
-      *
-      * The `ReleaseRequested -> AwaitingInFlight` gate waits on the WRITE-side drain and the in-flight
-      * count ONLY, NEVER on the inbound (read-side) channel draining: the fd close is prompt, and the
-      * in-memory inbound channel is independent of the fd (a live consumer drains it separately). The
-      * release MUST NOT gate on the inbound channel draining: a pooled connection with no reader would
-      * then never release, leaking the peer-FIN'd fd in CLOSE_WAIT.
-      *
-      *   - [[Teardown.Live]]: no close requested.
-      *   - [[Teardown.ReleaseRequested]]: close requested; parked waiters being unblocked.
-      *   - [[Teardown.AwaitingInFlight]]: write-side drained; awaiting the in-flight count to reach zero.
-      *   - [[Teardown.Released]]: terminal; the fd is closed exactly once, resources freed exactly once.
+    /** The pump drains first, then the driver. Abort may bypass either stage. Released means the driver owns the final
+      * close, whose completion is observable through the connection's release promise.
       */
     private[kyo] enum Teardown derives CanEqual:
-        case Live
-        case ReleaseRequested
-        case AwaitingInFlight
-        case Released
+        case Live, ReleaseRequested, Draining, AwaitingInFlight, Aborting, Released
     end Teardown
 
-    /** Create a connection. Does not start pumps; call `start()` after creation.
-      *
-      * `canRelease` is the per-backend teardown predicate that gates the `Connection.Teardown.AwaitingInFlight -> Released` transition (the io_uring
-      * in-flight count == 0; the poller guard holders == 0; the NIO key flushed; the JS handle destroyed). It defaults to `() => true` because the
-      * posix and JS drivers defer the actual fd close internally (the io_uring `pendingCloses` in-flight gate, the poller `HandleGuard` holder
-      * gate): for those backends `driver.closeHandle` is called eagerly and the in-flight deferral is realized inside the driver, so the connection
-      * releases promptly and the predicate is the trivial one. A backend that needs the connection itself to hold the release until its predicate
-      * clears supplies a non-trivial one.
-      */
+    /** Create a connection. Call start to run the pumps. */
     def init[Handle](
         handle: Handle,
         driver: IoDriver[Handle],
@@ -354,87 +368,16 @@ private[kyo] object Connection:
         canRelease: () => Boolean = () => true,
         clock: Clock = Clock.live
     )(using AllowUnsafe, Frame): Connection[Handle] =
-        val inbound  = Channel.Unsafe.init[Span[Byte]](channelCapacity)
-        val outbound = Channel.Unsafe.init[Span[Byte]](channelCapacity)
-        val state    = AtomicRef.Unsafe.init[Connection.State](Connection.State.Created)
-        // The teardown handoff as one named machine (the four per-backend exactly-once teardown dances unified): Live -> ReleaseRequested (the
-        // close won) -> AwaitingInFlight (the WRITE-side drain finished) -> Released (the fd closed exactly once, resources freed exactly once).
-        // The single CAS into Released is the exactly-once gate; it is reached only after the WritePump has finished with the outbound
-        // channel (the WRITE-side drain), so the fd is closed only once every queued span has actually been written, not merely taken off the
-        // channel. The inbound (read-side) drain NEVER gates this transition: a pooled connection with no reader would
-        // otherwise leak the peer-FIN'd fd in CLOSE_WAIT.
-        val teardown = AtomicRef.Unsafe.init[Connection.Teardown](Connection.Teardown.Live)
-        // The AwaitingInFlight -> Released transition: gated on the per-backend canRelease predicate, performed by exactly one carrier (the CAS),
-        // running cancel + closeHandle + onClose once. When canRelease is false the release is held; for the posix/JS backends canRelease is the
-        // trivial () => true and the in-flight deferral happens inside driver.closeHandle.
-
-        // The connection's close signal (kyo.net.Connection.onClosing). Completed once when closeFn wins the close, at close-START (before the
-        // channel drains and the handle teardown below), so an observer sees close-start not fd-release. completeDiscard is idempotent, so the
-        // re-entrant Closing branch and any repeat close are no-ops. Created before closeFn so the closure captures it. It never fires from
-        // detachForUpgrade (state=Upgrading bars this branch), which is correct: the upgraded connection is a fresh init with its own signal.
-        // Uninterruptible because awaiting a fiber links the awaiter's interrupt to it: a waiter that gives up (a timeout, a lost race) would
-        // otherwise complete the signal for every observer while the connection is still open.
+        val inbound        = Channel.Unsafe.init[Span[Byte]](channelCapacity)
+        val outbound       = Channel.Unsafe.init[Span[Byte]](channelCapacity)
+        val state          = AtomicRef.Unsafe.init[Connection.State](Connection.State.Created)
+        val teardown       = AtomicRef.Unsafe.init[Connection.Teardown](Connection.Teardown.Live)
         val closingPromise = Promise.Unsafe.initUninterruptible[Unit, Any]()
+        val releasePromise = driver.initRelease(handle)
 
-        // Forward reference to the Connection instance closeFn calls releaseHandle on. Set once, synchronously, right after the
-        // instance is constructed below, before closeFn can ever run (closeFn only fires once a pump starts or close() is called, both of
-        // which happen strictly after init returns the constructed connection to its caller).
+        // Pumps cannot run until start, after construction. A pump stopping during detach must never abandon the upgrade.
         var self: Connection[Handle] = null.asInstanceOf[Connection[Handle]]
-
-        val closeFn: () => Unit = () =>
-            // Win the close by CASing a live state -> Closing. Created and Established both go to
-            // Closing (a never-started connection closes too); Upgrading does NOT, since its fd is
-            // owned by the TLS upgrade. A second close loses the CAS and falls to the re-entrant
-            // Closing branch below.
-            if state.compareAndSet(Connection.State.Established, Connection.State.Closing)
-                || state.compareAndSet(Connection.State.Created, Connection.State.Closing)
-            then
-                // Fire the connection's close signal at close-start, before the drains and the handle teardown below.
-                closingPromise.completeDiscard(Result.succeed(()))
-                // Live -> ReleaseRequested: the close won; parked waiters are being unblocked by the drains below.
-                discard(teardown.compareAndSet(Connection.Teardown.Live, Connection.Teardown.ReleaseRequested))
-                // closeAwaitEmpty, not close: a consumer that has not yet drained the bytes the ReadPump staged before EOF can still take them
-                // (takes drain a closing channel until empty), so a close initiated on the read side does not discard buffered inbound bytes as
-                // close()'s dropped backlog would. The handle teardown below does not wait for that drain, so the fd is reclaimed even if the
-                // consumer never reads the rest (a pooled connection with no reader). This inbound (read-side) drain NEVER gates the release.
-                discard(inbound.closeAwaitEmpty())
-                // Mirror the ReadPump's inbound drain on the outbound side: closeAwaitEmpty marks the channel closing-for-writes (new offers
-                // fail Closed) while the WritePump keeps taking the already-queued spans until the channel is empty. A peer half-close
-                // (shutdown(SHUT_WR)) leaves the peer still READING, so the WritePump's parked partial write resumes when the socket becomes
-                // writable, flushes the queued tail in order, then takes again from the now-empty closing channel and gets Closed, which runs
-                // the WritePump's teardown and re-enters this closeFn. So the queued outbound bytes reach the peer instead of being discarded
-                // by a bare outbound.close(). The handle teardown is intentionally NOT chained on the drain fiber: that fiber completes when
-                // the channel queue is empty (the tail was TAKEN by the WritePump) which is before the tail is WRITTEN to the socket, so
-                // closing the fd there would race the in-flight write and drop the tail. The WritePump re-entry below is the real
-                // "outbound fully flushed" signal.
-                val outboundDrained = outbound.closeAwaitEmpty()
-                // Tear the handle down synchronously when nothing is left to write (the common idle case): do not wait for the WritePump's
-                // async take-Closed re-entry. This makes close() reach driver.closeHandle within its own call, so the transport's close()
-                // (which closes every still-registered connection just before the pool teardown) reclaims the fd while the driver's reap loop
-                // is still alive, instead of leaving the teardown to race an async re-entry. An empty channel alone is not enough: the pump
-                // may hold a span it took but has not finished writing (parked on a full socket), and releasing then drops that span's tail.
-                // Otherwise the WritePump re-entry below flushes first, bounded by the close-flush grace.
-                val pumpState = self.writePump.current
-                if outboundDrained.done() && !pumpState.holdsSpan then
-                    // ReleaseRequested -> AwaitingInFlight: the WRITE-side drain is done; attempt the gated release.
-                    discard(teardown.compareAndSet(Connection.Teardown.ReleaseRequested, Connection.Teardown.AwaitingInFlight))
-                    self.releaseHandle()
-                else if closeFlushGrace.isFinite then self.armCloseFlushGrace(pumpState)
-                end if
-            else if state.get() == Connection.State.Closing then
-                // Re-entrant close after closeFn itself initiated the close (the state is Closing).
-                // The WritePump reached this by taking Closed from the closing outbound channel after
-                // it had nothing left to write (the half-close flush completed), or by its
-                // write/writable wait failing (the peer is gone, or driver.close from the owning Scope
-                // failed every pending writable as the safety net). Either way the outbound side is
-                // finished, so advance to AwaitingInFlight and tear down the handle. This re-entry, not
-                // the drain fiber, is what bounds close(): a half-close that can drain reaches it after
-                // the flush, and a full close whose outbound can never drain reaches it once the peer's
-                // RST, the Scope's driver.close or the close-flush grace fails the parked writable, so close() never waits forever.
-                discard(teardown.compareAndSet(Connection.Teardown.ReleaseRequested, Connection.Teardown.AwaitingInFlight))
-                self.releaseHandle()
-                self.disarmCloseFlushGrace()
-            end if
+        val closeFn: () => Unit      = () => self.beginClose(abortive = false)
 
         val readPump  = new ReadPump(handle, driver, inbound, closeFn, grace, clock)
         val writePump = new WritePump(handle, driver, outbound, closeFn, AtomicRef.Unsafe.init[WriteState](WriteState.Idle))
@@ -447,7 +390,7 @@ private[kyo] object Connection:
             readPump,
             writePump,
             state,
-            closeFn,
+            releasePromise,
             closingPromise,
             AtomicBoolean.Unsafe.init(false),
             canRelease,
@@ -482,10 +425,14 @@ private[kyo] object Connection:
             def close()(using AllowUnsafe, Frame): Unit =
                 // Close both channels; there is no driver to cancel or handle to close. Idempotent via the CAS.
                 if closedFlag.compareAndSet(false, true) then
-                    closingPromise.completeDiscard(Result.succeed(()))
                     discard(in.close())
-                    discard(out.close())
-            private[kyo] def onClosing: Fiber.Unsafe[Unit, Any] = closingPromise
+                    discard(out.closeAwaitEmpty())
+                    closingPromise.completeUnitDiscard()
+            def abort()(using AllowUnsafe, Frame): Unit =
+                close()
+                discard(out.close())
+            def released(using AllowUnsafe): Fiber.Unsafe[Unit, Any] = closingPromise
+            private[kyo] def onClosing: Fiber.Unsafe[Unit, Any]      = closingPromise
             // not upgradable: no driver or socket, so the answer is known immediately
             def detachForUpgrade()(using AllowUnsafe, Frame)            = Fiber.Unsafe.fromResult(Result.succeed(Absent))
             private[net] def start()(using AllowUnsafe, Frame): Boolean = true // no pumps; immediately usable

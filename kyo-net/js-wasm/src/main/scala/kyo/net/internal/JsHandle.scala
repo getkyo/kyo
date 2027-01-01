@@ -15,6 +15,9 @@ import scala.scalajs.js
   * pending read can consume). They are delivered on the next `awaitRead` call without resuming the socket.
   */
 final private[kyo] class JsHandle private[kyo] (val socket: js.Dynamic, val id: HandleId, val createdAt: Frame):
+    // Process-owned streams do not emit socket finish or close when their connection ends.
+    var stdio: Boolean = false
+
     // Pending read promise (at most one). Absent when no read is pending.
     var pendingRead: Maybe[Promise.Unsafe[ReadOutcome, Abort[Closed]]] = Absent
 

@@ -229,6 +229,41 @@ final private[kyo] class JsIoDriver private (
       * (stdio, whose shim owns no socket) arms no timer. An abort keeps the immediate destroy: the upgrade abandon, the handshake deadline
       * and a peer reset destroy the socket themselves before this runs, and a socket Node already destroyed is left alone.
       */
+    override def awaitWriteDrain(handle: JsHandle, drained: () => Unit)(using AllowUnsafe, Frame): Unit =
+        val socket = handle.socket
+        if handle.stdio then
+            // A write callback follows all previously accepted writes, without ending process.stdout.
+            discard(js.Dynamic.global.process.stdout.write("", (() => drained()): js.Function0[Unit]))
+        else if socket.destroyed.asInstanceOf[Boolean] || socket.writableFinished.asInstanceOf[Boolean] then drained()
+        else
+            lazy val settle: js.Function0[Unit] = () =>
+                discard(socket.removeListener("finish", settle))
+                discard(socket.removeListener("close", settle))
+                drained()
+            discard(socket.once("finish", settle))
+            discard(socket.once("close", settle))
+            discard(socket.end())
+        end if
+    end awaitWriteDrain
+
+    override def pendingWriteBytes(handle: JsHandle)(using AllowUnsafe): Int =
+        // The stdio shim delegates writes but has no writableLength property of its own.
+        val writer = if handle.stdio then js.Dynamic.global.process.stdout else handle.socket
+        writer.writableLength.asInstanceOf[Int]
+    end pendingWriteBytes
+
+    override def closeConnection(handle: JsHandle, abort: Boolean, released: Promise.Unsafe[Unit, Any])(using AllowUnsafe, Frame): Unit =
+        cancel(handle)
+        readArmed -= handle
+        val socket = handle.socket
+        if handle.stdio || socket.closed.asInstanceOf[Boolean] then released.completeUnitDiscard()
+        else
+            val complete: js.Function0[Unit] = () => released.completeUnitDiscard()
+            discard(socket.once("close", complete))
+            discard(socket.destroy())
+        end if
+    end closeConnection
+
     def closeHandle(handle: JsHandle)(using allow: AllowUnsafe, frame: Frame): Unit =
         // Node's net.Socket#destroyed and #writableFinished are documented boolean properties; js.Dynamic erases them to untyped JS values,
         // so recovering the typed Boolean needs these narrowing casts. Safe per Node's documented property types; they cannot dissolve
@@ -238,20 +273,17 @@ final private[kyo] class JsIoDriver private (
         if !socket.destroyed.asInstanceOf[Boolean] then
             def destroyNow(): Unit =
                 if !socket.destroyed.asInstanceOf[Boolean] then discard(socket.destroy())
-            val settle: js.Function0[Unit] =
-                if handle.closeFlushGrace.isFinite then
-                    val timer = handle.clock.unsafe.sleep(handle.closeFlushGrace)
-                    timer.onComplete(_ => destroyNow())
+            if handle.closeFlushGrace.isFinite then
+                val timer = handle.clock.unsafe.sleep(handle.closeFlushGrace)
+                timer.onComplete(_ => destroyNow())
+                awaitWriteDrain(
+                    handle,
                     () =>
                         destroyNow()
-                        // Interrupting completes the timer and runs the callback above, which finds the socket destroyed and does nothing.
                         timer.interruptDiscard(Result.Panic(Interrupted(frame, "socket settled before the close grace")))
-                else () => destroyNow()
-            // `close` covers a socket that finished before this ran or that Node destroys on an error after the end.
-            discard(socket.once("finish", settle))
-            discard(socket.once("close", settle))
-            discard(socket.end())
-            if socket.writableFinished.asInstanceOf[Boolean] then settle()
+                )
+            else awaitWriteDrain(handle, () => destroyNow())
+            end if
         end if
     end closeHandle
 

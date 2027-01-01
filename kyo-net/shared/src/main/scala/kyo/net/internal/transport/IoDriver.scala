@@ -187,6 +187,22 @@ abstract private[kyo] class IoDriver[Handle]:
     /** Close the handle (fd, socket, channel). Idempotent. Cleans up any pending operations. */
     def closeHandle(handle: Handle)(using AllowUnsafe, Frame): Unit
 
+    /** Register the signal before the pumps start. A driver may close a socket itself on a fatal I/O error. */
+    def initRelease(handle: Handle)(using AllowUnsafe): Promise.Unsafe[Unit, Any] = Promise.Unsafe.initUninterruptible[Unit, Any]()
+
+    /** Writes accepted with Done can still be waiting on the driver. Called once after the write pump exits. */
+    def awaitWriteDrain(handle: Handle, drained: () => Unit)(using AllowUnsafe, Frame): Unit = drained()
+
+    /** Remaining driver bytes, sampled only by the close grace timer. */
+    def pendingWriteBytes(handle: Handle)(using AllowUnsafe): Int = 0
+
+    /** Cancel pending operations and release the handle. Asynchronous drivers complete the promise at their actual descriptor release point. */
+    def closeConnection(handle: Handle, abort: Boolean, released: Promise.Unsafe[Unit, Any])(using AllowUnsafe, Frame): Unit =
+        cancel(handle)
+        closeHandle(handle)
+        released.completeUnitDiscard()
+    end closeConnection
+
     /** Shutdown the driver. Closes the poll mechanism and completes the event loop fiber. Idempotent. */
     def close()(using AllowUnsafe, Frame): Unit
 

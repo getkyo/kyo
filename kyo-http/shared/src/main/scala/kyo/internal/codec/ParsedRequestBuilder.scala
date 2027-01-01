@@ -21,7 +21,7 @@ final private[kyo] class ParsedRequestBuilder(using AllowUnsafe):
     private var headerCount        = 0
     private var segmentCount       = 0
     private var flags              = 0
-    private var contentLengthValue = -1
+    private var contentLengthValue = -1L
     private var pathSet            = false
     private var querySet           = false
 
@@ -74,7 +74,7 @@ final private[kyo] class ParsedRequestBuilder(using AllowUnsafe):
     def setUpgrade(upgrade: Boolean): Unit =
         if upgrade then flags = flags | 128 else flags = flags & ~128
 
-    def setContentLength(len: Int): Unit =
+    def setContentLength(len: Long): Unit =
         contentLengthValue = len
 
     // -- Variable-length data --
@@ -197,13 +197,13 @@ final private[kyo] class ParsedRequestBuilder(using AllowUnsafe):
     /** Packs everything into the final ParsedRequest layout. 1 Array[Byte] allocation.
       *
       * Layout:
-      *   - [flags:2][contentLength:4][pathOff:2][pathLen:2][queryOff:2][queryLen:2] = 14 bytes
+      *   - [flags:2][contentLength:8][pathOff:2][pathLen:2][queryOff:2][queryLen:2] = 18 bytes
       *   - [segmentCount:2][seg1Off:2][seg1Len:2]... = 2 + segmentCount*4 bytes
       *   - [headerCount:2][h1NameOff:2][h1NameLen:2][h1ValOff:2][h1ValLen:2]... = 2 + headerCount*8 bytes
       *   - [raw bytes]
       */
     def build(): ParsedRequest =
-        val fixedSize        = 2 + 4 + 4 + 4 // flags + contentLength + path(off+len) + query(off+len)
+        val fixedSize        = 2 + 8 + 4 + 4 // flags + contentLength + path(off+len) + query(off+len)
         val segmentIndexSize = 2 + segmentCount * 4
         val headerIndexSize  = 2 + headerCount * 8
         val indexSize        = fixedSize + segmentIndexSize + headerIndexSize
@@ -215,7 +215,8 @@ final private[kyo] class ParsedRequestBuilder(using AllowUnsafe):
         // Flags
         val p1 = writeShort(result, 0, flags)
         // Content-Length
-        val p2 = writeInt(result, p1, contentLengthValue)
+        val high = writeInt(result, p1, (contentLengthValue >>> 32).toInt)
+        val p2   = writeInt(result, high, contentLengthValue.toInt)
 
         // Path offset and length
         val p3 =
@@ -274,7 +275,7 @@ final private[kyo] class ParsedRequestBuilder(using AllowUnsafe):
         headerCount = 0
         segmentCount = 0
         flags = 0
-        contentLengthValue = -1
+        contentLengthValue = -1L
         pathSet = false
         querySet = false
         pathOff = 0

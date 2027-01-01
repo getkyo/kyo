@@ -4,6 +4,7 @@ import java.io.IOException
 import java.lang.reflect.Field
 import java.nio.ByteBuffer
 import java.nio.channels.CancelledKeyException
+import java.nio.channels.SelectableChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.ServerSocketChannel
@@ -120,17 +121,17 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
     private val pendingStagedDeliveries =
         new java.util.concurrent.ConcurrentLinkedQueue[NioHandle]()
 
-    // Concurrent-collection audit: listener releases deferred to the selector's deregistration pass. releaseListener (any carrier) offers the
-    // closed server channel with its release promise; the poll carrier drains after each select(), the closing carrier drains once more after
+    // Concurrent-collection audit: channel releases deferred to the selector's deregistration pass. releaseChannel (any carrier) offers the
+    // closed channel with its release promise; the poll carrier drains after each select(), the closing carrier drains once more after
     // selector.close(), and a releasing carrier that observes the selector closed after its offer drains its own entry. More than one consumer,
     // so entries are dequeued with poll() (never the peek-then-poll the single-consumer queues above use) and a still-registered entry is
     // re-offered rather than left at the head: poll is atomic, so no entry is completed twice or dropped. Same raw-ConcurrentLinkedQueue
     // no-equivalent exception as its siblings; offer is the happens-before barrier.
-    private val pendingListenerReleases =
-        new java.util.concurrent.ConcurrentLinkedQueue[(ServerSocketChannel, Promise.Unsafe[Unit, Any])]()
+    private val pendingChannelReleases =
+        new java.util.concurrent.ConcurrentLinkedQueue[(SelectableChannel, Promise.Unsafe[Unit, Any])]()
 
     // Set right after selector.close() in close(): from then on implCloseSelector has killed every channel, so a queued release is true
-    // regardless of isRegistered(). Read after an offer by releaseListener and by the poll carrier's re-offer, paired with close()'s write
+    // regardless of isRegistered(). Read after an offer by releaseChannel and by the poll carrier's re-offer, paired with close()'s write
     // before its drain, so an entry that misses the closing drain is completed by the carrier that offered it: volatile ordering makes at
     // least one side observe the other.
     // Unsafe: construction-time bridge.
@@ -1117,9 +1118,9 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
         drainGraceStaging(handle).foreach(staged => stashUpgradeBytes(handle, staged))
     end detachForUpgrade
 
-    def closeHandle(handle: NioHandle)(using AllowUnsafe, Frame): Unit =
+    private def closeChannel(handle: NioHandle, abort: Boolean)(using AllowUnsafe, Frame): Unit =
         Log.live.unsafe.debug(s"$label closeHandle ${handleLabel(handle)}")
-        cleanupPending(handle)
+        // Retire interest before clearing the read arm, as cancel does. The release queue wakes the selector after close.
         try
             val key = handle.channel.keyFor(selector)
             if (key ne null) && key.isValid then
@@ -1127,7 +1128,12 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
         catch
             case _: CancelledKeyException => ()
         end try
-        NioHandle.close(handle)
+        cleanupPending(handle)
+        NioHandle.close(handle, abort)
+    end closeChannel
+
+    def closeHandle(handle: NioHandle)(using AllowUnsafe, Frame): Unit =
+        closeChannel(handle, abort = false)
         // Wake the selector so the cancelled key is deregistered, and on JDK 11+ the channel's fd actually kill()ed, on the next select()
         // pass. channel.close defers both to a selection operation, and the loop parks in an indefinite select() with no timeout, so on an
         // otherwise-idle driver (the last connection closing, or a peer-FIN teardown with nothing else pending) this close would otherwise
@@ -1162,12 +1168,19 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
       * not started it completes on the loop's first pass or in `close()`, whichever comes first, and never earlier.
       */
     def releaseListener(serverChannel: ServerSocketChannel, released: Promise.Unsafe[Unit, Any])(using AllowUnsafe): Unit =
-        discard(pendingListenerReleases.offer((serverChannel, released)))
-        discard(selector.wakeup())
-        if selectorClosed.get() then drainListenerReleases()
-    end releaseListener
+        releaseChannel(serverChannel, released)
 
-    /** Complete every queued listener release whose channel the selector has deregistered, re-queuing the rest for the next pass.
+    override def closeConnection(handle: NioHandle, abort: Boolean, released: Promise.Unsafe[Unit, Any])(using AllowUnsafe, Frame): Unit =
+        closeChannel(handle, abort)
+        releaseChannel(handle.channel, released)
+
+    private def releaseChannel(channel: SelectableChannel, released: Promise.Unsafe[Unit, Any])(using AllowUnsafe): Unit =
+        discard(pendingChannelReleases.offer((channel, released)))
+        discard(selector.wakeup())
+        if selectorClosed.get() then drainChannelReleases()
+    end releaseChannel
+
+    /** Complete every queued channel release whose channel the selector has deregistered, re-queuing the rest for the next pass.
       *
       * `isRegistered()` is the observation: `SelectorImpl.processDeregisterQueue` decrements the channel's key count one statement before it
       * calls `kill()`, so a false read after `select()` returned means the fd is closed. A channel still registered cancelled its key after that
@@ -1177,22 +1190,23 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
       * accumulate toward the rebuild threshold. Bounded by the size snapshot so a re-queued entry is not revisited within the pass. After a re-queue the closed flag is re-read: a `close()` that ran between
       * the registration check and the re-offer drained a queue this entry was absent from, and this carrier then completes it itself.
       */
-    private def drainListenerReleases()(using AllowUnsafe): Unit =
-        var remaining = pendingListenerReleases.size()
+    private def drainChannelReleases()(using AllowUnsafe): Unit =
+        var remaining = pendingChannelReleases.size()
         var requeued  = false
         while remaining > 0 do
             remaining -= 1
-            val entry = pendingListenerReleases.poll()
+            val entry = pendingChannelReleases.poll()
             if entry ne null then
                 if selectorClosed.get() || !entry._1.isRegistered() then entry._2.completeUnitDiscard()
                 else
-                    discard(pendingListenerReleases.offer(entry))
-                    discard(selector.wakeup())
+                    discard(pendingChannelReleases.offer(entry))
                     requeued = true
             end if
         end while
-        if requeued && selectorClosed.get() then drainListenerReleases()
-    end drainListenerReleases
+        if requeued then
+            if selectorClosed.get() then drainChannelReleases()
+            else discard(selector.wakeup())
+    end drainChannelReleases
 
     def close()(using AllowUnsafe, Frame): Unit =
         if closedFlag.compareAndSet(false, true) then
@@ -1200,14 +1214,14 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
                 s"$label closing driver, failing ${pendingReads.size()} reads, ${pendingWritables.size()} writes, ${pendingConnects.size()} connects, ${pendingAccepts.size()} accepts"
             )
             // Failing a promise runs its callbacks inline, so the selector teardown is in a `finally`: a throw from one of them must not
-            // leave the selector open or the queued listener releases pending. The flag is set before the drain so a
+            // leave the selector open or the queued channel releases pending. The flag is set before the drain so a
             // release armed after this drain completes itself.
             try failPendingOps()
             finally
                 try selector.close()
                 catch case _: IOException => ()
                 selectorClosed.set(true)
-                drainListenerReleases()
+                drainChannelReleases()
                 diagRegistration.close()
             end try
         end if
@@ -1451,9 +1465,10 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
             // now be registered cleanly. Done before key dispatch so a freshly registered channel can have its
             // interest armed (awaitX) and reported on the next cycle.
             drainPendingRegistrations()
-            // Complete the releases of listeners closed since the previous pass: the select() that just returned ran the deregistration that
-            // kills a cancelled listener channel. Before dispatch, so a continuation awaiting a release runs among this cycle's completions.
-            drainListenerReleases()
+            // Complete the releases of channels closed since the previous pass: the select() that just returned ran the deregistration that
+            // kills a cancelled channel. Before dispatch, so a continuation awaiting a release runs among this cycle's completions.
+            val releasing = !pendingChannelReleases.isEmpty
+            if releasing then drainChannelReleases()
             // Apply any deferred STARTTLS demand-driven upgrade arm on this (poll) carrier, so its OP_READ registration is selector-confined and
             // never a cross-carrier interestOps read-modify-write. Done after drainPendingRegistrations (the channel's key already
             // exists, kept live by detachForUpgrade) and before reassert so the freshly armed read is reasserted on this same cycle if needed.
@@ -1472,9 +1487,9 @@ final private[kyo] class NioIoDriver private (@volatile private[net] var selecto
                 Log.live.unsafe.debug(s"$label select returned $n ready keys")
                 dispatchReadyKeys()
             else
-                // All zero-key returns from an indefinite select() are wakeup-driven (readiness change, wakeup() call, or spurious return).
-                // Every zero-key return counts toward the spin-rebuild heuristic so a stuck selector is detected regardless of elapsed time.
-                zeroKeyReturns += 1
+                // A pass processing channel closes made progress even if no key was ready.
+                if releasing then zeroKeyReturns = 0
+                else zeroKeyReturns += 1
                 if shouldRebuild(zeroKeyReturns) then
                     given Frame = Frame.internal
                     Log.live.unsafe.debug(s"$label selector spin detected ($zeroKeyReturns zero-key returns), rebuilding selector")

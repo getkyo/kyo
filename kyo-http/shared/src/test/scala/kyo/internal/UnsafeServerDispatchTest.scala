@@ -1197,6 +1197,133 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
         def wsEcho(req: HttpRequest[Any], ws: HttpWebSocket)(using Frame): Unit < (Async & Abort[Closed]) =
             ws.stream.foreach(ws.put).handle(Abort.run[Closed]).unit
 
+        "a WebSocket upgrade requires a GET without a request body and never acknowledges Expect" in {
+            val base = wsUpgradeRequest("ws")
+            Kyo.foreachDiscard(Chunk(
+                base.replace("GET ", "HEAD "),
+                base.dropRight(2) + "Content-Length: 1\r\nExpect: 100-continue\r\n\r\n",
+                base.dropRight(2) + "Transfer-Encoding: chunked\r\n\r\n"
+            )) { request =>
+                val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                val outbound = Channel.Unsafe.init[Span[Byte]](16)
+                sendRequest(inbound, request)
+                UnsafeServerDispatch.serve(routerOf(Seq(HttpHandler.webSocket("ws")(wsEcho)), Absent), inbound, outbound, defaultConfig)
+                collectWsUpgradeResponse(outbound).map { response =>
+                    discard(inbound.close())
+                    assert(response.startsWith("HTTP/1.1 400"), response)
+                    if request.startsWith("HEAD") then assert(outbound.size().contains(0))
+                }
+            }
+        }
+
+        "a missing upgrade key fails before accept and the refusal carries filter headers" in {
+            AtomicInt.initWith { started =>
+                val handler  = HttpHandler.webSocket("ws", accept = _ => started.incrementAndGet.unit)(wsEcho)
+                val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                val outbound = Channel.Unsafe.init[Span[Byte]](16)
+                sendRequest(inbound, wsUpgradeRequest("ws").replace("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", ""))
+                UnsafeServerDispatch.serve(
+                    routerOf(Seq(handler), Present(HttpServerConfig.Cors.allowAll)),
+                    inbound,
+                    outbound,
+                    defaultConfig
+                )
+                collectResponse(outbound).map { response =>
+                    started.get.map { count =>
+                        assert(count == 0)
+                        assert(response.startsWith("HTTP/1.1 400") && response.contains("Access-Control-Allow-Origin: *"), response)
+                    }
+                }
+            }
+        }
+
+        "WebSocket subprotocol negotiation respects the filtered request" in {
+            val restrict = new HttpFilter.Passthrough[Nothing]:
+                def apply[I, O, E, S](
+                    request: HttpRequest[I],
+                    next: HttpRequest[I] => HttpResponse[O] < (S & Async & Abort[E | HttpResponse.Halt])
+                )(using Frame): HttpResponse[O] < (S & Async & Abort[E | HttpResponse.Halt]) =
+                    next(request.setHeader("Sec-WebSocket-Protocol", "second"))
+            val handler = HttpHandler.withFilter(
+                HttpHandler.webSocket("ws", HttpWebSocket.Config(subprotocols = Seq("first", "second")))(wsEcho),
+                restrict
+            )
+            val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+            val outbound = Channel.Unsafe.init[Span[Byte]](16)
+            sendRequest(inbound, wsUpgradeRequest("ws").dropRight(2) + "Sec-WebSocket-Protocol: first, second\r\n\r\n")
+            UnsafeServerDispatch.serve(routerOf(Seq(handler), Absent), inbound, outbound, defaultConfig)
+            collectWsUpgradeResponse(outbound).map { response =>
+                discard(inbound.close())
+                assert(response.contains("Sec-WebSocket-Protocol: second"), response)
+            }
+        }
+
+        "an upgrade refused with 204 omits framing headers even with Expect" in {
+            val handler = HttpHandler.webSocket("ws", accept = _ => HttpResponse.halt(HttpResponse(HttpStatus.NoContent)))(wsEcho)
+            Kyo.foreachDiscard(Chunk("", "Expect: 100-continue\r\n")) { extra =>
+                val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                val outbound = Channel.Unsafe.init[Span[Byte]](16)
+                sendRequest(inbound, wsUpgradeRequest("ws").dropRight(2) + extra + "\r\n")
+                UnsafeServerDispatch.serve(routerOf(Seq(handler), Absent), inbound, outbound, defaultConfig)
+                collectWsUpgradeResponse(outbound).map { response =>
+                    assert(response.startsWith("HTTP/1.1 204"), response)
+                    assert(!response.toLowerCase.contains("content-length:"), response)
+                }
+            }
+        }
+
+        "disconnect interrupts a parked WebSocket accept without writing an answer" in {
+            for
+                started  <- Latch.init(1)
+                released <- AtomicBoolean.init(false)
+                handler =
+                    HttpHandler.webSocket("ws", accept = _ => Sync.ensure(released.set(true))(started.release.andThen(Async.never)))(wsEcho)
+                inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                outbound = Channel.Unsafe.init[Span[Byte]](16)
+                closing  = Fiber.Promise.Unsafe.init[Unit, Any]()
+                _        = UnsafeServerDispatch.serve(
+                    routerOf(Seq(handler), Absent),
+                    inbound,
+                    outbound,
+                    defaultConfig,
+                    onClosing = Present(closing)
+                )
+                _ = sendRequest(inbound, wsUpgradeRequest("ws"))
+                _ <- started.await
+                _ = closing.completeUnitDiscard()
+                stopped <- pollUntil(released.unsafe.get(), 4096)
+            yield
+                assert(stopped)
+                assert(outbound.size().contains(0))
+            end for
+        }
+
+        "CORS preserves the WebSocket route and the headers on both refusal and acceptance" in {
+            val handler = HttpHandler.webSocket(
+                "ws",
+                accept = req =>
+                    if req.query("ticket").contains("ok") then Kyo.unit
+                    else HttpResponse.halt(HttpResponse.unauthorized.setHeader("WWW-Authenticate", "Bearer"))
+            )(wsEcho)
+            val router = routerOf(Seq(handler), Present(HttpServerConfig.Cors.allowAll))
+            Kyo.foreach(Chunk("ws", "ws?ticket=ok")) { path =>
+                val inbound  = Channel.Unsafe.init[Span[Byte]](16)
+                val outbound = Channel.Unsafe.init[Span[Byte]](16)
+                sendRequest(inbound, wsUpgradeRequest(path))
+                UnsafeServerDispatch.serve(router, inbound, outbound, defaultConfig)
+                collectResponse(outbound).map { response =>
+                    discard(inbound.close())
+                    response
+                }
+            }.map { responses =>
+                val refused = responses(0)
+                assert(refused.startsWith("HTTP/1.1 401") && refused.contains("WWW-Authenticate: Bearer"), refused)
+                assert(refused.contains("Connection: close") && !refused.contains("Sec-WebSocket-Accept"), refused)
+                assert(responses(1).startsWith("HTTP/1.1 101"), responses(1))
+                assert(responses.forall(_.contains("Access-Control-Allow-Origin: *")), responses.toString)
+            }
+        }
+
         "HttpWebSocket upgrade succeeds" in {
             val handler = HttpHandler.webSocket("ws")(wsEcho)
             val router  = routerOf(Seq(handler), Absent)
@@ -1599,6 +1726,248 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
                     assert(text == "piggybacked", s"Expected 'piggybacked', got: '$text'")
                     discard(inbound.close())
                     ()
+                }
+            }
+        }
+
+        /** Serves an upgrade whose read also carries the frame "first", with the read carrying "second" already queued behind it, and
+          * returns the echoes in arrival order. A first echo other than "first" ends the read, since what is lost never arrives.
+          */
+        def echoesOfFramesSentWithTheUpgrade(inbound: Channel.Unsafe[Span[Byte]])(queueSecond: Span[Byte] => Unit)(using
+            Frame,
+            kyo.test.AssertScope
+        ): Chunk[String] < Async =
+            val router   = routerOf(Seq(HttpHandler.webSocket("ws")(wsEcho)), Absent)
+            val outbound = Channel.Unsafe.init[Span[Byte]](64)
+            val upgrade  = wsUpgradeRequest("ws").getBytes(StandardCharsets.US_ASCII) ++ encodeClientTextFrame("first")
+            discard(inbound.offer(Span.fromUnsafe(upgrade)))
+            queueSecond(Span.fromUnsafe(encodeClientTextFrame("second")))
+            UnsafeServerDispatch.serve(router, inbound, outbound, defaultConfig)
+            collectWsUpgradeResponse(outbound).map { response =>
+                assert(response.contains("101"), s"Expected 101, got: $response")
+                readWsFrame(outbound).map { echoed =>
+                    val first = decodeServerTextFrame(echoed)
+                    if first != "first" then Chunk(first)
+                    else readWsFrame(outbound).map(second => Chunk(first, decodeServerTextFrame(second)))
+                }
+            }
+        end echoesOfFramesSentWithTheUpgrade
+
+        "bytes that arrive with the upgrade are read before the reads queued behind them" in {
+            val inbound = Channel.Unsafe.init[Span[Byte]](64)
+            echoesOfFramesSentWithTheUpgrade(inbound)(second => discard(inbound.offer(second))).map { echoes =>
+                assert(echoes == Chunk("first", "second"), s"echoes in arrival order: $echoes")
+                discard(inbound.close())
+                succeed
+            }
+        }
+
+        "bytes that arrive with the upgrade are kept when the inbound channel is full" in {
+            val inbound = Channel.Unsafe.init[Span[Byte]](1)
+            echoesOfFramesSentWithTheUpgrade(inbound) { second =>
+                // The parser's take of the upgrade read moves this parked put into the freed slot, so the channel is full again
+                // when the upgrade is dispatched.
+                discard(inbound.putFiber(second))
+            }.map { echoes =>
+                assert(echoes == Chunk("first", "second"), s"echoes in arrival order: $echoes")
+                discard(inbound.close())
+                succeed
+            }
+        }
+
+        /** Server frames under 126 bytes as "Close <code>" or "opcode <n>", ending with what does not parse. */
+        def serverFrames(wire: Array[Byte]): Chunk[String] =
+            @scala.annotation.tailrec
+            def loop(at: Int, acc: Chunk[String]): Chunk[String] =
+                if at == wire.length then acc
+                else if wire.length - at < 2 || wire.length - at - 2 < (wire(at + 1) & 0x7f) then
+                    acc.append(s"${wire.length - at} bytes that are not a whole frame")
+                else
+                    val opcode = wire(at) & 0x0f
+                    val len    = wire(at + 1) & 0x7f
+                    val shown  =
+                        if opcode == 0x8 && len >= 2 then s"Close ${((wire(at + 2) & 0xff) << 8) | (wire(at + 3) & 0xff)}"
+                        else s"opcode $opcode"
+                    loop(at + 2 + len, acc.append(shown))
+            loop(0, Chunk.empty)
+        end serverFrames
+
+        /** Reads the server's frames from `outbound` until its Close frame. */
+        def readUntilServerClose(outbound: Channel.Unsafe[Span[Byte]], wire: Array[Byte])(using Frame): Array[Byte] < Async =
+            if serverFrames(wire).lastMaybe.exists(_.startsWith("Close")) then wire
+            else
+                Abort.run[Closed](outbound.safe.take).map {
+                    case Result.Success(span) => readUntilServerClose(outbound, wire ++ span.toArray)
+                    case _                    => wire
+                }
+
+        /** Serves an upgrade followed by `frames`, reads what the server writes until its Close frame, answers it with the client's Close
+          * (RFC 6455 section 5.5.1), and returns each frame the server wrote until it closed the connection, as "Close <code>" or
+          * "opcode <n>". On these bare channels the server's close of the connection is the close of its inbound channel; the outbound one
+          * stays open, so what it wrote is still there to read.
+          */
+        def framesUntilClosed(
+            handler: (HttpRequest[Any], HttpWebSocket) => Unit < (Async & Abort[Closed]),
+            config: HttpWebSocket.Config,
+            frames: Array[Byte],
+            clock: Clock = Clock.live,
+            afterUpgrade: Unit < Async = Kyo.unit
+        )(using Frame): Chunk[String] < Async =
+            val router   = routerOf(Seq(HttpHandler.webSocket("ws", config)(handler)), Absent)
+            val inbound  = Channel.Unsafe.init[Span[Byte]](64)
+            val outbound = Channel.Unsafe.init[Span[Byte]](64)
+            discard(inbound.offer(Span.fromUnsafe(wsUpgradeRequest("ws").getBytes(StandardCharsets.US_ASCII) ++ frames)))
+            UnsafeServerDispatch.serve(router, inbound, outbound, defaultConfig, clock = clock)
+            collectWsUpgradeResponse(outbound).andThen(afterUpgrade).andThen(readUntilServerClose(outbound, Array.emptyByteArray)).map {
+                wire =>
+                    discard(inbound.offer(Span.fromUnsafe(encodeClientCloseFrame(1000))))
+                    pollUntil(inbound.closed()).map { closed =>
+                        val rest = outbound.drain().getOrElse(Chunk.empty).flatMap(s => Chunk.from(s.toArray))
+                        val sent = serverFrames(wire ++ rest.toArray)
+                        if closed then sent else sent.append("and the connection is still open")
+                    }
+            }
+        end framesUntilClosed
+
+        // RFC 6455 section 7.1.2: an endpoint closes the connection once it has both sent and received a Close frame.
+        "a server that sent its Close keeps the connection open until the client's Close" in {
+            Clock.withTimeControl { control =>
+                Clock.get.map { clock =>
+                    val config   = HttpWebSocket.Config(closeTimeout = 9.seconds)
+                    val router   = routerOf(Seq(HttpHandler.webSocket("ws", config)((_, _) => Kyo.unit)), Absent)
+                    val inbound  = Channel.Unsafe.init[Span[Byte]](64)
+                    val outbound = Channel.Unsafe.init[Span[Byte]](64)
+                    discard(inbound.offer(Span.fromUnsafe(wsUpgradeRequest("ws").getBytes(StandardCharsets.US_ASCII))))
+                    UnsafeServerDispatch.serve(router, inbound, outbound, defaultConfig, clock = clock)
+                    for
+                        _      <- collectWsUpgradeResponse(outbound)
+                        wire   <- readUntilServerClose(outbound, Array.emptyByteArray)
+                        _      <- control.awaitPendingSleeper(9.seconds)
+                        open   <- Sync.defer(!inbound.closed())
+                        _      <- Sync.defer(discard(inbound.offer(Span.fromUnsafe(encodeClientCloseFrame(1000)))))
+                        closed <- pollUntil(inbound.closed())
+                    yield
+                        assert(serverFrames(wire) == Chunk("Close 1000"), s"frames the server sent: ${serverFrames(wire)}")
+                        assert(open, "the server closed the connection before the client's Close")
+                        assert(closed, "the server left the connection open after the closing handshake")
+                    end for
+                }
+            }
+        }
+
+        "a server that sent its Close closes the connection after closeTimeout when the client never answers" in {
+            Clock.withTimeControl { control =>
+                Clock.get.map { clock =>
+                    val config   = HttpWebSocket.Config(closeTimeout = 9.seconds)
+                    val router   = routerOf(Seq(HttpHandler.webSocket("ws", config)((_, _) => Kyo.unit)), Absent)
+                    val inbound  = Channel.Unsafe.init[Span[Byte]](64)
+                    val outbound = Channel.Unsafe.init[Span[Byte]](64)
+                    discard(inbound.offer(Span.fromUnsafe(wsUpgradeRequest("ws").getBytes(StandardCharsets.US_ASCII))))
+                    UnsafeServerDispatch.serve(router, inbound, outbound, defaultConfig, clock = clock)
+                    for
+                        _      <- collectWsUpgradeResponse(outbound)
+                        _      <- readUntilServerClose(outbound, Array.emptyByteArray)
+                        _      <- control.awaitPendingSleeper(9.seconds)
+                        _      <- control.advance(9.seconds)
+                        closed <- pollUntil(inbound.closed())
+                    yield assert(closed, "the server left the connection open")
+                    end for
+                }
+            }
+        }
+
+        "a session whose handler returns sends Close 1000 and closes the connection" in {
+            framesUntilClosed((_, _) => Kyo.unit, HttpWebSocket.Config(), Array.emptyByteArray).map { frames =>
+                assert(frames == Chunk("Close 1000"), s"frames the server sent before closing: $frames")
+            }
+        }
+
+        "a client frame over maxFrameSize is answered with Close 1009 and the connection closes" in {
+            framesUntilClosed(wsEcho, HttpWebSocket.Config(maxFrameSize = 4.bytes), encodeClientTextFrame("hello")).map { frames =>
+                assert(frames == Chunk("Close 1009"), s"frames the server sent after a 5-byte frame over a 4-byte limit: $frames")
+            }
+        }
+
+        "an unmasked client frame is answered with Close 1002 and the connection closes" in {
+            val unmasked = Array[Byte]((0x80 | 0x1).toByte, 5) ++ "hello".getBytes(StandardCharsets.US_ASCII)
+            framesUntilClosed(wsEcho, HttpWebSocket.Config(), unmasked).map { frames =>
+                assert(frames == Chunk("Close 1002"), s"frames the server sent after an unmasked client frame: $frames")
+            }
+        }
+
+        // RFC 6455 section 5.5.1: an endpoint that receives a Close frame sends one in response as soon as practical, and sends no data
+        // frame after it.
+        "a Close from the client is echoed while the handler still runs, and a put after it fails" in {
+            val inbound  = Channel.Unsafe.init[Span[Byte]](64)
+            val outbound = Channel.Unsafe.init[Span[Byte]](64)
+            for
+                echoed    <- Latch.init(1)
+                putDone   <- Latch.init(1)
+                putResult <- AtomicRef.init(Absent: Maybe[Result[Closed, Unit]])
+                handler = (_: HttpRequest[Any], ws: HttpWebSocket) =>
+                    echoed.await.andThen(Abort.run[Closed](ws.put(HttpWebSocket.Payload.Text("late"))))
+                        .map(r => putResult.set(Present(r)).andThen(putDone.release))
+                router = routerOf(Seq(HttpHandler.webSocket("ws")(handler)), Absent)
+                _      = discard(inbound.offer(Span.fromUnsafe(
+                    wsUpgradeRequest("ws").getBytes(StandardCharsets.US_ASCII) ++ encodeClientCloseFrame(4001, "bye")
+                )))
+                _ = UnsafeServerDispatch.serve(router, inbound, outbound, defaultConfig)
+                _     <- collectWsUpgradeResponse(outbound)
+                echo  <- readWsFrame(outbound)
+                _     <- echoed.release
+                _     <- putDone.await
+                put   <- putResult.get
+                ended <- pollUntil(inbound.closed())
+            yield
+                val (opcode, payload) = decodeServerFrame(echo)
+                val code              = ((payload(0) & 0xff) << 8) | (payload(1) & 0xff)
+                assert((opcode, code) == (0x8, 4001), s"the server's first frame after the client's Close 4001: opcode $opcode, code $code")
+                assert(put.exists(_.isFailure), s"the handler's put after the echo: $put")
+                assert(ended, "the server left the connection open")
+            end for
+        }
+
+        // RFC 6455 section 5.5.1: after sending a Close frame an endpoint sends nothing more, so a Ping that arrives after it goes
+        // unanswered.
+        "a Ping that arrives after the server's Close is not answered" in {
+            val inbound  = Channel.Unsafe.init[Span[Byte]](64)
+            val outbound = Channel.Unsafe.init[Span[Byte]](64)
+            val handler  = (_: HttpRequest[Any], ws: HttpWebSocket) => ws.close().andThen(ws.onPeerClose)
+            val router   = routerOf(Seq(HttpHandler.webSocket("ws")(handler)), Absent)
+            discard(inbound.offer(Span.fromUnsafe(wsUpgradeRequest("ws").getBytes(StandardCharsets.US_ASCII))))
+            UnsafeServerDispatch.serve(router, inbound, outbound, defaultConfig)
+            for
+                _     <- collectWsUpgradeResponse(outbound)
+                close <- readWsFrame(outbound)
+                _ = discard(inbound.offer(Span.fromUnsafe(encodeClientPingFrame("p".getBytes(StandardCharsets.US_ASCII)))))
+                _ = discard(inbound.offer(Span.fromUnsafe(encodeClientCloseFrame(1000))))
+                ended <- pollUntil(inbound.closed())
+                after = outbound.drain().getOrElse(Chunk.empty).flatMap(s => Chunk.from(s.toArray))
+            yield
+                assert(decodeServerFrame(close)._1 == 0x8, s"the server's first frame: opcode ${decodeServerFrame(close)._1}")
+                assert(ended, "the server left the connection open")
+                assert(after.isEmpty, s"bytes the server wrote after its Close: ${after.map(b => f"${b & 0xff}%02x").mkString(" ")}")
+            end for
+        }
+
+        "autoPingInterval sends a Ping every interval" in {
+            Clock.withTimeControl { control =>
+                Clock.get.map { clock =>
+                    Latch.init(1).map { pinged =>
+                        val config  = HttpWebSocket.Config(autoPingInterval = Present(7.seconds))
+                        val handler = (_: HttpRequest[Any], _: HttpWebSocket) => pinged.await
+                        // Each fence waits for the pinger's next sleep, which it arms only after writing the Ping before it.
+                        val twoIntervals =
+                            control.awaitPendingSleeper(7.seconds)
+                                .andThen(control.advance(7.seconds))
+                                .andThen(control.awaitPendingSleeper(7.seconds))
+                                .andThen(control.advance(7.seconds))
+                                .andThen(control.awaitPendingSleeper(7.seconds))
+                                .andThen(pinged.release)
+                        framesUntilClosed(handler, config, Array.emptyByteArray, clock, twoIntervals).map { frames =>
+                            assert(frames == Chunk("opcode 9", "opcode 9", "Close 1000"), s"frames the server sent: $frames")
+                        }
+                    }
                 }
             }
         }
@@ -3876,6 +4245,107 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
             }
         }
 
+        "a streamed upload accepts a Content-Length beyond Int.MaxValue and reads the first bytes" in {
+            val handler = HttpRoute.postRaw("large").request(_.bodyStream).response(_.bodyText).handler { req =>
+                readText(req.fields.body.take(1)).map(HttpResponse.ok(_))
+            }
+            Clock.use { clock =>
+                val (inbound, outbound, probe) = serveWith(defaultConfig, clock)(handler)
+                sendRequest(inbound, "POST /large HTTP/1.1\r\nHost: h\r\nContent-Length: 3221225472\r\n\r\nstart")
+                collectResponse(outbound).map { response =>
+                    assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("start"), response)
+                    assert(response.toLowerCase.contains("connection: close"), response)
+                    discard(inbound.close())
+                    probe.closed.map(closed => assert(closed))
+                }
+            }
+        }
+
+        "a streamed body crossing the 32-bit boundary ends at the declared byte before a pipelined request" in {
+            val handler = HttpRoute.postRaw("large").request(_.bodyStream).response(_.bodyText).handler { req =>
+                req.fields.body.fold(0L)((total, bytes) => total + bytes.size).map(total => HttpResponse.ok(total.toString))
+            }
+            Clock.withTimeControl { _ =>
+                Clock.use { clock =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig, clock)(handler, hello)
+                    // Reuse one immutable buffer to exercise the entire 3 GiB transfer without a multi-gigabyte allocation.
+                    val block = Span.fromUnsafe(new Array[Byte](1024 * 1024))
+                    sendRequest(inbound, "POST /large HTTP/1.1\r\nHost: h\r\nContent-Length: 3221225473\r\n\r\n")
+                    for
+                        _ <- Kyo.foreachDiscard(0 until 3072)(_ => inbound.safe.put(block))
+                        _ <-
+                            inbound.safe.put(Span.fromUnsafe("xGET /hello HTTP/1.1\r\nHost: h\r\n\r\n".getBytes(StandardCharsets.US_ASCII)))
+                        first  <- collectResponse(outbound)
+                        second <- collectResponse(outbound)
+                    yield
+                        assert(first.startsWith("HTTP/1.1 200 OK") && first.endsWith("3221225473"), first)
+                        assert(second.startsWith("HTTP/1.1 200 OK") && second.endsWith("world"), second)
+                    end for
+                }
+            }
+        }
+
+        "a resumed streaming reader gets a full idle window before the server closes a silent peer" in {
+            Kyo.foreachDiscard(Chunk(false, true)) { chunked =>
+                Clock.withTimeControl { tc =>
+                    for
+                        paused  <- Latch.init(1)
+                        resume  <- Latch.init(1)
+                        reading <- Latch.init(1)
+                        clock   <- Clock.get
+                        handler = HttpRoute.postRaw("resume").request(_.bodyStream).response(_.bodyText).handler { req =>
+                            readText(req.fields.body.take(1)).andThen(paused.release).andThen(resume.await).andThen(reading.release)
+                                .andThen(readText(req.fields.body)).map(HttpResponse.ok(_))
+                        }
+                        (inbound, _, probe) = serveWith(defaultConfig.idleTimeout(200.millis), clock)(handler)
+                        body = if chunked then "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n" else "Content-Length: 10\r\n\r\nhello"
+                        _    = sendRequest(inbound, "POST /resume HTTP/1.1\r\nHost: h\r\n" + body)
+                        _      <- paused.await
+                        _      <- tc.advance(200.millis)
+                        _      <- tc.advance(180.millis)
+                        _      <- resume.release
+                        _      <- reading.await
+                        parked <- pollUntil(inbound.pendingTakes().contains(1))
+                        _ = assert(parked)
+                        _ <- tc.advance(20.millis)
+                        _ = assert(!inbound.closed(), s"peer only had 20 ms after resumption, chunked=$chunked")
+                        _      <- tc.advance(200.millis)
+                        closed <- probe.closed
+                    yield assert(closed)
+                }
+            }
+        }
+
+        "a paused chunked body reader can resume after handler work outlives the idle timeout" in {
+            Clock.withTimeControl { tc =>
+                for
+                    paused <- Latch.init(1)
+                    resume <- Latch.init(1)
+                    clock  <- Clock.get
+                    handler = HttpRoute.postRaw("pause").request(_.bodyStream).response(_.bodyText).handler { req =>
+                        for
+                            first <- readText(req.fields.body.take(1))
+                            _     <- paused.release
+                            _     <- resume.await
+                            rest  <- readText(req.fields.body)
+                        yield HttpResponse.ok(s"$first|$rest")
+                    }
+                    idle                   = 200.millis
+                    (inbound, outbound, _) = serveWith(defaultConfig.idleTimeout(idle), clock)(handler)
+                    _ = sendRequest(inbound, "POST /pause HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                    _      <- paused.await
+                    parked <- pollUntil(inbound.pendingTakes().contains(1))
+                    _ = assert(parked)
+                    _ <- tc.advance(idle)
+                    _ <- tc.advance(idle)
+                    _ = assert(!inbound.closed(), "the handler is working while the decoder waits")
+                    _ = sendRequest(inbound, "5\r\nworld\r\n0\r\n\r\n")
+                    _        <- resume.release
+                    response <- collectResponse(outbound)
+                yield assert(response.endsWith("hello|world"), response)
+            }
+        }
+
         "interrupting a body read clears awaitingPeer so the idle timer does not close the connection during handler work" in {
             Latch.init(1).map { cancelRead =>
                 Latch.init(1).map { readCancelled =>
@@ -4076,25 +4546,64 @@ class UnsafeServerDispatchTest extends kyo.BaseHttpTest:
             }
         }
 
-        "buffered candidate advancing to a streaming candidate delivers a single-pass body stream" in {
-            val bufferedHeight = HttpRoute
-                .postRaw("block" / HttpPath.Capture[Int]("height"))
-                .request(_.bodyText)
-                .response(_.bodyText)
-                .handler(req => HttpResponse.ok(s"height:${req.fields.height}:${req.fields.body}"))
-            val streamingHash = HttpRoute
-                .postRaw("block" / HttpPath.Capture[String]("hash"))
-                .request(_.bodyStream)
-                .response(_.bodyText)
-                .handler { req =>
-                    def readText =
-                        req.fields.body.run.map(spans => spans.map(s => new String(s.toArray, StandardCharsets.US_ASCII)).mkString)
-                    for
-                        first  <- readText
-                        second <- readText
-                    yield HttpResponse.ok(s"hash:${req.fields.hash}:$first|$second")
-                    end for
+        val bufferedHeight = HttpRoute
+            .postRaw("block" / HttpPath.Capture[Int]("height"))
+            .request(_.bodyText)
+            .response(_.bodyText)
+            .handler(req => HttpResponse.ok(s"height:${req.fields.height}:${req.fields.body}"))
+        val streamingHash = HttpRoute
+            .postRaw("block" / HttpPath.Capture[String]("hash"))
+            .request(_.bodyStream)
+            .response(_.bodyText)
+            .handler { req =>
+                def readText =
+                    req.fields.body.run.map(spans => spans.map(s => new String(s.toArray, StandardCharsets.US_ASCII)).mkString)
+                for
+                    first  <- readText
+                    second <- readText
+                yield HttpResponse.ok(s"hash:${req.fields.hash}:$first|$second")
+                end for
+            }
+
+        "a streaming match after a buffered candidate accepts either framing beyond maxContentLength" in {
+            Clock.use { clock =>
+                Kyo.foreachDiscard(Chunk(
+                    "Content-Length: 10\r\n\r\nhelloworld",
+                    "Transfer-Encoding: chunked\r\n\r\na\r\nhelloworld\r\n0\r\n\r\n"
+                )) { body =>
+                    val (inbound, outbound, _) =
+                        serveWith(defaultConfig.maxContentLength(8.bytes), clock)(bufferedHeight, streamingHash, hello)
+                    sendRequest(inbound, s"POST /block/abc HTTP/1.1\r\nHost: h\r\n$body")
+                    collectResponse(outbound).map { response =>
+                        assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("hash:abc:helloworld|"), response)
+                    }
                 }
+            }
+        }
+
+        "Expect is answered only after choosing between a buffered and streaming candidate" in {
+            Clock.use { clock =>
+                Kyo.foreachDiscard(Chunk("42", "abc")) { segment =>
+                    val (inbound, outbound, _) = serveWith(defaultConfig.maxContentLength(5.bytes), clock)(bufferedHeight, streamingHash)
+                    sendRequest(inbound, s"POST /block/$segment HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n")
+                    collectResponse(outbound).map { head =>
+                        if segment == "42" then
+                            assert(head.startsWith("HTTP/1.1 417"), head)
+                            discard(inbound.close())
+                            Kyo.unit
+                        else
+                            assert(head.startsWith("HTTP/1.1 100"), head)
+                            sendRequest(inbound, "helloworld")
+                            collectResponse(outbound).map { response =>
+                                assert(response.startsWith("HTTP/1.1 200 OK") && response.endsWith("hash:abc:helloworld|"), response)
+                                discard(inbound.close())
+                            }
+                    }
+                }
+            }
+        }
+
+        "buffered candidate advancing to a streaming candidate delivers a single-pass body stream" in {
             Clock.withTimeControl { _ =>
                 Clock.use { clock =>
                     val (inbound, outbound, _) = serveWith(defaultConfig, clock)(bufferedHeight, streamingHash, hello)
