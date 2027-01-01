@@ -126,6 +126,21 @@ class AdderTest extends kyo.test.Test[Any]:
                 val v2 = ref.get()
                 assert(v1 == 5 && v2 == 0)
             }
+            "toString is the sum" in {
+                val ref = LongAdder.Unsafe.init()
+                ref.add(5)
+                assert(ref.toString == "5")
+            }
+            "is a Number whose value is the sum" in {
+                val ref = LongAdder.Unsafe.init()
+                ref.add(5)
+                (ref: Any) match
+                    case n: Number =>
+                        assert(n.intValue() == 5 && n.longValue() == 5L && n.floatValue() == 5.0f && n.doubleValue() == 5.0)
+                    case other =>
+                        fail(s"not a Number: ${other.getClass.getName}")
+                end match
+            }
         }
 
         "double" - {
@@ -150,6 +165,21 @@ class AdderTest extends kyo.test.Test[Any]:
                 val v1 = ref.sumThenReset()
                 val v2 = ref.get()
                 assert(v1 == 5.0 && v2 == 0.0)
+            }
+            "toString is the sum" in {
+                val ref = DoubleAdder.Unsafe.init()
+                ref.add(2.5)
+                assert(ref.toString == "2.5")
+            }
+            "is a Number whose value is the sum" in {
+                val ref = DoubleAdder.Unsafe.init()
+                ref.add(2.5)
+                (ref: Any) match
+                    case n: Number =>
+                        assert(n.intValue() == 2 && n.longValue() == 2L && n.floatValue() == 2.5f && n.doubleValue() == 2.5)
+                    case other =>
+                        fail(s"not a Number: ${other.getClass.getName}")
+                end match
             }
         }
     }
