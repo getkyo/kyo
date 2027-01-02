@@ -106,15 +106,23 @@ class JvmBufferTest extends Test:
         // Regression guard for the boxing this accessor set exists to avoid: the generic get/set dispatch
         // through UnsafeLayout[A] boxes every primitive element (type erasure), so an op built from THEM
         // instead of the non-generic accessors must fail this same bound.
+        //
+        // Read through an erased generic helper and publish the returned Object to a volatile sink so
+        // HotSpot C2 / Graal escape analysis cannot scalar-replace the boxed java.lang.Long away when
+        // Buffer.get is monomorphic. The helper adds zero boxing of its own: Buffer.get already returns
+        // Object (boxed inside UnsafeLayout[Long].read).
         "the generic get/set dispatch allocates above the bound, proving the accessors above are load-bearing" in {
-            val b = Buffer.alloc[Long](4)
+            def readGeneric[A](buf: Buffer[A]): Any = buf.get(0)
+            @volatile var sink: Any                 = null
+            val b                                   = Buffer.alloc[Long](4)
             try
+                b.setLong(0, 1234567890123L)
                 val failure = intercept[kyo.test.AssertionFailed] {
                     AllocationProbe.assertBoundedPerOp(warmupIters, measuredIters, 0.0) {
-                        b.set(0, 1234567890123L)
-                        discard(b.get(0))
+                        sink = readGeneric(b)
                     }
                 }
+                assert(java.util.Objects.equals(sink, java.lang.Long.valueOf(1234567890123L)))
                 assert(failure.diagram.contains("per-op allocation"))
             finally b.close()
             end try
