@@ -149,7 +149,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
             }
         }
 
-        "exports registered counter at interval".onlyJvm in {
+        "exports registered counter at interval" in {
             withCollector { (config, metricCh) =>
                 val uniqueName = "test.export.counter." + java.util.UUID.randomUUID().toString.take(8)
                 val counter    = Stat.initScope("test", "export").initCounter(uniqueName, "test counter")
@@ -181,7 +181,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
             }
         }
 
-        "exports registered histogram at interval".onlyJvm in {
+        "exports registered histogram at interval" in {
             withCollector { (config, metricCh) =>
                 val uniqueName = "test.export.histogram." + java.util.UUID.randomUUID().toString.take(8)
                 val histogram  = Stat.initScope("test", "export").initHistogram(uniqueName, "test histogram")
@@ -219,7 +219,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
             }
         }
 
-        "exports registered gauge at interval".onlyJvm in {
+        "exports registered gauge at interval" in {
             withCollector { (config, metricCh) =>
                 val uniqueName           = "test.export.gauge." + java.util.UUID.randomUUID().toString.take(8)
                 @volatile var gaugeValue = 99.5
@@ -248,7 +248,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
             }
         }
 
-        "the series of one name export as one metric with a data point per attribute set, carrying the unit".onlyJvm in {
+        "the series of one name export as one metric with a data point per attribute set, carrying the unit" in {
             withCollector { (config, metricCh) =>
                 val uniqueName = "test.export.attributed." + java.util.UUID.randomUUID().toString.take(8)
                 val scope      = Stat.initScope("test", "export")
@@ -276,7 +276,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
         // (UnsafeCounter.get is adder.sumThenReset), so they keep DELTA temporality and a per-export start.
         // These leaves pin both halves of that contract against the real exporter over two exports.
 
-        "a histogram data point carries CumulativeTemporality and a fixed series-start startTimeUnixNano".onlyJvm in {
+        "a histogram data point carries CumulativeTemporality and a fixed series-start startTimeUnixNano" in {
             withCollector { (config, metricCh) =>
                 val uniqueName = "test.export.cumulative." + java.util.UUID.randomUUID().toString.take(8)
                 val histogram  = Stat.initScope("test", "export").initHistogram(uniqueName, "cumulative histogram")
@@ -301,7 +301,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
             }
         }
 
-        "a counter data point still carries DeltaTemporality with an advancing start".onlyJvm in {
+        "a counter data point still carries DeltaTemporality with an advancing start" in {
             withCollector { (config, metricCh) =>
                 val uniqueName = "test.export.delta." + java.util.UUID.randomUUID().toString.take(8)
                 val counter    = Stat.initScope("test", "export").initCounter(uniqueName, "delta counter")
@@ -330,7 +330,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
             }
         }
 
-        "the exported histogram sum is the cumulative total and is stable across two exports".onlyJvm in {
+        "the exported histogram sum is the cumulative total and is stable across two exports" in {
             withCollector { (config, metricCh) =>
                 val uniqueName = "test.export.sum." + java.util.UUID.randomUUID().toString.take(8)
                 val histogram  = Stat.initScope("test", "export").initHistogram(uniqueName, "sum histogram")
@@ -352,7 +352,7 @@ class OTLPMetricsExporterTest extends kyo.test.Test[Any]:
             }
         }
 
-        "multiple intervals trigger multiple exports".onlyJvm in {
+        "multiple intervals trigger multiple exports" in {
             withCollector { (config, metricCh) =>
                 val uniqueName = "test.export.multi." + java.util.UUID.randomUUID().toString.take(8)
                 val counter    = Stat.initScope("test", "export").initCounter(uniqueName, "test counter")

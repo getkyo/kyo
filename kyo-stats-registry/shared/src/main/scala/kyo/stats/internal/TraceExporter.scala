@@ -95,12 +95,14 @@ object TraceExporter {
                             def end(now: Instant)(implicit _au: AllowUnsafe)                             = spans.foreach(_.end(now))
                             def event(n: String, a: Attributes, now: Instant)(implicit _au: AllowUnsafe) = spans.foreach(_.event(n, a, now))
                             def setStatus(status: UnsafeTraceSpan.Status)(implicit _au: AllowUnsafe) = spans.foreach(_.setStatus(status))
+                            override def setAttributes(a: Attributes)(implicit _au: AllowUnsafe)     = spans.foreach(_.setAttributes(a))
                         }
                     case None =>
                         new UnsafeTraceSpan {
                             def end(now: Instant)(implicit _au: AllowUnsafe)                             = spans.foreach(_.end(now))
                             def event(n: String, a: Attributes, now: Instant)(implicit _au: AllowUnsafe) = spans.foreach(_.event(n, a, now))
                             def setStatus(status: UnsafeTraceSpan.Status)(implicit _au: AllowUnsafe) = spans.foreach(_.setStatus(status))
+                            override def setAttributes(a: Attributes)(implicit _au: AllowUnsafe)     = spans.foreach(_.setAttributes(a))
                         }
                 }
             }

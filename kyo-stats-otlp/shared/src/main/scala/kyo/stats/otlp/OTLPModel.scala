@@ -150,7 +150,15 @@ object KeyValue:
 
     /** Attributes as OTLP key-values with unique keys and typed array elements. */
     def of(attributes: Attributes): Seq[KeyValue] =
-        attributes.normalized.get.map {
+        if attributes.get.isEmpty then Seq.empty
+        else attributes.normalized.get.map(fromAttribute)
+
+    private[otlp] def of(attributes: Map[String, Attribute]): Seq[KeyValue] =
+        if attributes.isEmpty then Seq.empty
+        else attributes.values.toList.sortBy(_.name).map(fromAttribute)
+
+    private def fromAttribute(attr: Attribute): KeyValue =
+        attr match
             case Attribute.BooleanAttribute(name, value)     => KeyValue(name, AnyValue.boolean(value))
             case Attribute.DoubleAttribute(name, value)      => KeyValue(name, AnyValue.double(value))
             case Attribute.LongAttribute(name, value)        => KeyValue(name, AnyValue.int(value))
@@ -159,7 +167,6 @@ object KeyValue:
             case Attribute.DoubleListAttribute(name, value)  => KeyValue(name, AnyValue.array(value.map(AnyValue.double)))
             case Attribute.LongListAttribute(name, value)    => KeyValue(name, AnyValue.array(value.map(AnyValue.int)))
             case Attribute.StringListAttribute(name, value)  => KeyValue(name, AnyValue.array(value.map(AnyValue.string)))
-        }
 end KeyValue
 
 /** OTLP AnyValue union type. Each variant has exactly one field set. */
