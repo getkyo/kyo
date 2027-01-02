@@ -288,8 +288,16 @@ object TestKyo {
             structure.allProjectRefs.find(_.project == name).toSeq.flatMap(ref =>
                 (ref / crossScalaVersions).get(structure.data).getOrElse(Nil)
             )
-        val versions = modules.flatMap(versionsOf).distinct.sortBy(v => if (v == primary) 0 else 1)
-        val passes   = versions.flatMap { v =>
+        // Order primary first, then sbt plugin cross-versions (2.12, 3.8.x) while libraries remain on
+        // the boot primary Scala 3 version, then Scala 2.13 library cross-versions last. `++2.13.x`
+        // switches cross-built libraries (kyo-stats-registry, kyo-scheduler, kyo-config) whose
+        // crossScalaVersions omit `primary` (they list 3.3.x + 2.13.x), so a later `++primary` cannot
+        // switch them back and any plugin pass running after 2.13.x would hit a Scala version mismatch.
+        val versions = modules.flatMap(versionsOf).distinct.sortBy { v =>
+            val tier = if (v == primary) 0 else if (v.startsWith("2.13")) 2 else 1
+            (tier, v)
+        }
+        val passes = versions.flatMap { v =>
             val at = modules.filter(m => versionsOf(m).contains(v))
             if (at.isEmpty) Nil else Seq(s"++$v", at.map(m => s"$m/publishLocal").mkString("all ", " ", ""))
         }
@@ -1097,7 +1105,10 @@ object TestKyo {
     }
 
     /** The Scala 2.x versions in crossScalaVersions across projects, plus the other versions sbt plugins
-      * cross-build for (their sbt 2 build), sorted so each gets its own test pass.
+      * cross-build for (their sbt 2 build). Plugin cross-versions (2.12, 3.8.x) run before Scala 2.13
+      * library cross-versions so plugin scripted tasks always evaluate Scala 3 library dependencies
+      * (kyo-doctest, kyo-ffi, kyo-test-runner -> kyo-stats-registry/kyo-scheduler) before `++2.13.x`
+      * moves cross-built libraries off the boot Scala 3 version.
       */
     private def findCrossVersions(extracted: Extracted): Seq[String] = {
         val structure = extracted.structure
@@ -1106,6 +1117,6 @@ object TestKyo {
             val versions = (ref / crossScalaVersions).get(structure.data).getOrElse(Nil)
             val isPlugin = (ref / sbtPlugin).get(structure.data).getOrElse(false)
             versions.filter(v => v.startsWith("2.") || (isPlugin && v != primary))
-        }.distinct.sorted
+        }.distinct.sortBy(v => (if (v.startsWith("2.13")) 1 else 0, v))
     }
 }
