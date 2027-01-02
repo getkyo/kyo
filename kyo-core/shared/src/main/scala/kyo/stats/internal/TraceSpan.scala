@@ -15,6 +15,9 @@ final case class TraceSpan(unsafe: UnsafeTraceSpan):
 
     def setStatus(status: UnsafeTraceSpan.Status)(using Frame): Unit < Sync =
         Sync.Unsafe.defer(unsafe.setStatus(status))
+
+    def setAttributes(a: Attributes)(using Frame): Unit < Sync =
+        Sync.Unsafe.defer(unsafe.setAttributes(a))
 end TraceSpan
 
 object TraceSpan:
@@ -57,6 +60,13 @@ object TraceSpan:
                                     loop(c.tail)
                             loop(l)
                         end setStatus
+                        override def setAttributes(a: Attributes)(using AllowUnsafe) =
+                            @tailrec def loop(c: Seq[TraceSpan]): Unit =
+                                if c.nonEmpty then
+                                    c.head.unsafe.setAttributes(a)
+                                    loop(c.tail)
+                            loop(l)
+                        end setAttributes
                 )
 
     private val currentSpan = Local.init(Maybe.empty[TraceSpan])

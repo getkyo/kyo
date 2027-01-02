@@ -85,7 +85,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
 
     "sendTraces" - {
 
-        "sends spans to collector".onlyJvm in {
+        "sends spans to collector" in {
             withCollector { (config, traceCh, _) =>
                 val span = OTLPSpan(
                     traceId = "0af7651916cd43dd8448eb211c80319c",
@@ -117,7 +117,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "includes resource attributes".onlyJvm in {
+        "includes resource attributes" in {
             withCollector { (config, traceCh, _) =>
                 val request = ExportTraceRequest(
                     resourceSpans = Seq(ResourceSpans(
@@ -146,7 +146,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "includes span attributes and events".onlyJvm in {
+        "includes span attributes and events" in {
             withCollector { (config, traceCh, _) =>
                 val span = OTLPSpan(
                     traceId = "abc",
@@ -186,7 +186,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "sends multiple spans in batch".onlyJvm in {
+        "sends multiple spans in batch" in {
             withCollector { (config, traceCh, _) =>
                 val spans = (1 to 5).map(i =>
                     OTLPSpan(
@@ -220,7 +220,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "parent-child relationship preserved".onlyJvm in {
+        "parent-child relationship preserved" in {
             withCollector { (config, traceCh, _) =>
                 val parent = OTLPSpan(
                     traceId = "aaa",
@@ -259,7 +259,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "retries after 503 and delivers".onlyJvm in {
+        "retries after 503 and delivers" in {
             val attempts = new java.util.concurrent.atomic.AtomicInteger(0)
             for
                 traceCh <- Channel.init[ExportTraceRequest](10)
@@ -281,7 +281,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             end for
         }
 
-        "retries after 429 and delivers".onlyJvm in {
+        "retries after 429 and delivers" in {
             val attempts = new java.util.concurrent.atomic.AtomicInteger(0)
             for
                 traceCh <- Channel.init[ExportTraceRequest](10)
@@ -303,7 +303,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             end for
         }
 
-        "handles partial success with rejected spans".onlyJvm in {
+        "handles partial success with rejected spans" in {
             for
                 traceCh <- Channel.init[ExportTraceRequest](10)
                 traceHandler = mkTraceRoute.handler { req =>
@@ -329,7 +329,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
 
     "sendMetrics" - {
 
-        "sends counter metrics".onlyJvm in {
+        "sends counter metrics" in {
             withCollector { (config, _, metricCh) =>
                 val request = ExportMetricsRequest(
                     resourceMetrics = Seq(ResourceMetrics(
@@ -367,7 +367,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "sends histogram metrics".onlyJvm in {
+        "sends histogram metrics" in {
             withCollector { (config, _, metricCh) =>
                 val request = ExportMetricsRequest(
                     resourceMetrics = Seq(ResourceMetrics(
@@ -410,7 +410,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "sends gauge metrics".onlyJvm in {
+        "sends gauge metrics" in {
             withCollector { (config, _, metricCh) =>
                 val request = ExportMetricsRequest(
                     resourceMetrics = Seq(ResourceMetrics(
@@ -444,7 +444,7 @@ class OTLPClientTest extends kyo.test.Test[Any]:
             }
         }
 
-        "handles partial success with rejected data points".onlyJvm in {
+        "handles partial success with rejected data points" in {
             for
                 metricCh <- Channel.init[ExportMetricsRequest](10)
                 traceHandler = mkTraceRoute.handler { _ =>

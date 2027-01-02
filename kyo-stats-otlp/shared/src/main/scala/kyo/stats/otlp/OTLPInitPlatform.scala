@@ -18,12 +18,7 @@ private[otlp] object OTLPInitPlatform:
                 Fiber.initUnscoped {
                     Scope.run {
                         OTLPMetricsExporter.run(config).andThen {
-                            OTLPClient.startExportLoop(
-                                config.bspScheduleDelay,
-                                config.bspExportTimeout,
-                                "traces",
-                                exporter.trigger
-                            )(exporter.flush(config))
+                            exporter.startTraceLoop()
                         }.andThen {
                             // Keep scope alive forever so fibers aren't interrupted
                             Async.never

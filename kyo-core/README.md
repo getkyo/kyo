@@ -984,7 +984,7 @@ val missing: Maybe[Counter] < Sync   = orders.findCounter("processsed") // Absen
 
 `findCounter`, `findGauge` and `findHistogram` answer `Absent` when nothing is registered at that name and never create anything, so a misspelled path fails visibly instead of becoming a brand-new zeroed instrument that an exporter publishes and a dashboard renders as a permanent flat line.
 
-`stats.traceSpan(name, attributes)(v)`, on a `Stat` scope, wraps a computation in a trace span exported through the registered exporters.
+`stats.traceSpan(name, attributes)(v)`, on a `Stat` scope, wraps a computation in a trace span exported through the registered exporters. Inside `v`, `kyo.stats.internal.TraceSpan.current` returns that span, and its `setAttributes` adds attributes known only once the work has run, such as a response status; a name the span already has takes the new value.
 
 `Stat.traceListen(exporter)(v)` registers an exporter for the duration of `v`. Exporters implement `kyo.stats.internal.TraceExporter` from kyo-stats-registry, which `import kyo.*` does not bring in; kyo-stats-otlp provides one for OpenTelemetry.
 

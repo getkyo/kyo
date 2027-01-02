@@ -345,11 +345,11 @@ span.end(Instant.now())
 
 > **Caution:** `TraceExporter.get` does classpath discovery on *every call*. It is not cached. Call it once at application startup, hold the result in a `val`, and pass that to anything that needs it.
 
-> **Note:** `TraceExporter.all` composes exporters by fan-out: `end`, `event`, and `setStatus` fire on every span. For propagation it only exposes the *first* `Propagatable` exporter's `traceId` and `spanId`; the other exporters' IDs are silently dropped on the propagation path even though their lifecycle methods still fire.
+> **Note:** `TraceExporter.all` composes exporters by fan-out: `end`, `event`, `setStatus`, and `setAttributes` fire on every span. For propagation it only exposes the *first* `Propagatable` exporter's `traceId` and `spanId`; the other exporters' IDs are silently dropped on the propagation path even though their lifecycle methods still fire.
 
 ### Driving a span: `UnsafeTraceSpan`
 
-Between `startSpan` and the call that ends it, the caller drives an `UnsafeTraceSpan`. Three methods, all `Unsafe`:
+Between `startSpan` and the call that ends it, the caller drives an `UnsafeTraceSpan`. Four methods, all `Unsafe`:
 
 ```scala
 import kyo.AllowUnsafe.embrace.danger
@@ -365,9 +365,12 @@ span.event(
     Attributes.add("key", "user:42"),
     Instant.now()
 )
+span.setAttributes(Attributes.add("http.response.status_code", 504))
 span.setStatus(UnsafeTraceSpan.Status.Error("upstream timeout"))
 span.end(Instant.now())
 ```
+
+`setAttributes` adds attributes that are known only once the traced work has run, like a response status that does not exist when the span starts. A name the span already has takes the new value, and a call after `end` is ignored. Unlike the other three methods it has a default no-op body, so an exporter that does not record late attributes need not override it.
 
 The `Status` sealed type has three variants:
 
