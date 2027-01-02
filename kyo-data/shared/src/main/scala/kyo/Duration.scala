@@ -19,6 +19,30 @@ object Duration:
     /** Exception thrown for invalid duration parsing. */
     class InvalidDuration(message: String)(using Frame) extends KyoException(message)
 
+    private val parsePattern = """(\d+)\s*([a-zA-Z]+)""".r
+
+    // Exact name before prefix: Micros precedes Minutes in Units.all, so a prefix-only
+    // lookup would match "m" against "micros" instead of Minutes' exact alias "m".
+    private def parseUnit(unit: String): Maybe[Units] =
+        Maybe.fromOption(
+            Units.all.find(_.names.contains(unit))
+                .orElse(Units.all.find(_.names.exists(_.startsWith(unit))))
+        )
+
+    private def parseRaw(s: String): Result[String, Duration] =
+        s.trim.toLowerCase(java.util.Locale.ROOT) match
+            case "infinity" | "inf"        => Result.succeed(Infinity)
+            case parsePattern(value, unit) =>
+                value.toLongOption match
+                    case None            => Result.fail(s"Invalid duration number: $value")
+                    case Some(longValue) =>
+                        parseUnit(unit) match
+                            case Present(unitEnum) => Result.succeed(fromUnits(longValue, unitEnum))
+                            case Absent            => Result.fail(s"Invalid duration unit: $unit")
+            case _ => Result.fail(s"Invalid duration format: $s")
+        end match
+    end parseRaw
+
     /** Parses a string representation of a duration.
       *
       * @param s
@@ -27,22 +51,7 @@ object Duration:
       *   A Result containing either the parsed Duration or an InvalidDuration error
       */
     def parse(s: String)(using Frame): Result[InvalidDuration, Duration] =
-        val pattern = """(\d+)\s*([a-zA-Z]+)""".r
-        s.trim.toLowerCase match
-            case "infinity" | "inf"   => Result.succeed(Infinity)
-            case pattern(value, unit) =>
-                for
-                    longValue <-
-                        Result.catching[NumberFormatException](value.toLong)
-                            .mapFailure(_ => InvalidDuration(s"Invalid number: $value"))
-                    unitEnum <-
-                        Units.all.find(_.names.exists(_.startsWith(unit)))
-                            .map(Result.succeed)
-                            .getOrElse(Result.fail(InvalidDuration(s"Invalid unit: $unit")))
-                yield fromUnits(longValue, unitEnum)
-            case _ => Result.fail(InvalidDuration(s"Invalid duration format: $s"))
-        end match
-    end parse
+        parseRaw(s).mapFailure(InvalidDuration(_))
 
     /** Represents zero duration. */
     val Zero: Duration = 0L
@@ -268,26 +277,11 @@ object Duration:
 
     /** Parses a Duration from a string like "5s", "100ms", "2 hours", "infinity".
       *
-      * This reimplements Duration's parsing logic directly to avoid the Frame requirement of Duration.parse.
+      * Delegates to `parseRaw` so it shares `Duration.parse`'s grammar without requiring a `Frame`.
       */
     given Flag.Reader.Scalar[Duration] with
-        private val pattern = """(\d+)\s*([a-zA-Z]+)""".r
-
         def apply(s: String): Either[Throwable, Duration] =
-            s.trim.toLowerCase match
-                case "infinity" | "inf"   => Right(Duration.Infinity)
-                case pattern(value, unit) =>
-                    val parsedLong: Either[Throwable, Long] =
-                        try Right(value.toLong)
-                        catch case _: NumberFormatException => Left(new IllegalArgumentException(s"Invalid duration number: $value"))
-                    parsedLong.flatMap { longValue =>
-                        Duration.Units.values.find(_.names.exists(_ == unit))
-                            .orElse(Duration.Units.values.find(_.names.exists(_.startsWith(unit)))) match
-                            case None           => Left(new IllegalArgumentException(s"Invalid duration unit: $unit"))
-                            case Some(unitEnum) => Right(Duration.fromUnits(longValue, unitEnum))
-                    }
-                case _ => Left(new IllegalArgumentException(s"Invalid duration format: $s"))
-        end apply
+            parseRaw(s).mapFailure(new IllegalArgumentException(_)).toEither
 
         def typeName: String = "Duration"
     end given
