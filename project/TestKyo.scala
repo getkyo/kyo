@@ -288,8 +288,16 @@ object TestKyo {
             structure.allProjectRefs.find(_.project == name).toSeq.flatMap(ref =>
                 (ref / crossScalaVersions).get(structure.data).getOrElse(Nil)
             )
-        val versions = modules.flatMap(versionsOf).distinct.sortBy(v => if (v == primary) 0 else 1)
-        val passes   = versions.flatMap { v =>
+        // Order primary first, then sbt plugin cross-versions (2.12, 3.8.x) while libraries remain on
+        // the boot primary Scala 3 version, then Scala 2.13 library cross-versions last. `++2.13.x`
+        // switches cross-built libraries (kyo-stats-registry, kyo-scheduler, kyo-config) whose
+        // crossScalaVersions omit `primary` (they list 3.3.x + 2.13.x), so a later `++primary` cannot
+        // switch them back and any plugin pass running after 2.13.x would hit a Scala version mismatch.
+        val versions = modules.flatMap(versionsOf).distinct.sortBy { v =>
+            val tier = if (v == primary) 0 else if (v.startsWith("2.13")) 2 else 1
+            (tier, v)
+        }
+        val passes = versions.flatMap { v =>
             val at = modules.filter(m => versionsOf(m).contains(v))
             if (at.isEmpty) Nil else Seq(s"++$v", at.map(m => s"$m/publishLocal").mkString("all ", " ", ""))
         }
@@ -471,8 +479,7 @@ object TestKyo {
       * the project, so it reaches the project's dependents even when the files are some other
       * project's test sources.
       */
-    val mainInputs: SettingKey[Seq[File]] = SettingKey[Seq[File]](
-        "testKyoMainInputs",
+    val mainInputs: SettingKey[Seq[File]] = settingKey[Seq[File]](
         "Files or directories outside the source and resource directories whose files feed the project's main artifact"
     )
 
@@ -480,8 +487,7 @@ object TestKyo {
       * such as repository files a suite opens by path. A change under one is a test change of the
       * project.
       */
-    val testInputs: SettingKey[Seq[File]] = SettingKey[Seq[File]](
-        "testKyoTestInputs",
+    val testInputs: SettingKey[Seq[File]] = settingKey[Seq[File]](
         "Files or directories outside the source and resource directories that the project's tests read"
     )
 
@@ -649,8 +655,8 @@ object TestKyo {
       *
       * Two sources. `buildDependencies` holds the `dependsOn` graph. The settings graph holds everything a
       * setting or task takes from another project, which `dependsOn` never shows: `.withKyoTest` appends
-      * kyo-test-runner's test classpath to `Test / unmanagedClasspath`; `kyo-settings` appends kyo-doctest
-      * to `Test / unmanagedJars` and `doctestExtraClasspath`; FFI modules run kyo-ffi-codegen through
+      * kyo-test-runner's test classpath to `Test / unmanagedClasspath`; `kyo-settings` supplies kyo-doctest
+      * through `doctestExtraClasspath`; FFI modules run kyo-ffi-codegen through
       * `ffiCodegenClasspath` to generate their bindings; scripted suites publish other modules locally
       * (`scriptedDependencies`); kyo-website's tests serve kyo-website-bundle's linked JS. Each such
       * dependency is an edge, so no list of keys can fall behind the build.
@@ -658,7 +664,7 @@ object TestKyo {
       * The part an edge reaches follows the key that takes it: a doctest key reaches doctests, a test
       * configuration or a test or scripted task reaches tests, anything else (generators, compile
       * classpaths) reaches main. One edge kind is dropped: a JVM-only project's classes on a JS, Native or
-      * Wasm classpath, as `kyo-settings` puts kyo-doctest on every platform. Those linkers cannot load JVM
+      * Wasm classpath (such as `doctestExtraClasspath` on cross-project rows). Those linkers cannot load JVM
       * classes, so no green build of a non-JVM module uses them, and a change to them reaches nothing
       * there. A task that runs a JVM project (codegen, publishing) is kept on every platform.
       */
@@ -922,7 +928,6 @@ object TestKyo {
                     fp match {
                         case RangePosition(_, LineRange(start, end)) => (start to end).toSet
                         case LinePosition(_, line)                   => Set(line)
-                        case _                                       => Set(fp.startLine)
                     }
                 case _ => Set.empty
             }
@@ -1100,7 +1105,10 @@ object TestKyo {
     }
 
     /** The Scala 2.x versions in crossScalaVersions across projects, plus the other versions sbt plugins
-      * cross-build for (their sbt 2 build), sorted so each gets its own test pass.
+      * cross-build for (their sbt 2 build). Plugin cross-versions (2.12, 3.8.x) run before Scala 2.13
+      * library cross-versions so plugin scripted tasks always evaluate Scala 3 library dependencies
+      * (kyo-doctest, kyo-ffi, kyo-test-runner -> kyo-stats-registry/kyo-scheduler) before `++2.13.x`
+      * moves cross-built libraries off the boot Scala 3 version.
       */
     private def findCrossVersions(extracted: Extracted): Seq[String] = {
         val structure = extracted.structure
@@ -1109,6 +1117,6 @@ object TestKyo {
             val versions = (ref / crossScalaVersions).get(structure.data).getOrElse(Nil)
             val isPlugin = (ref / sbtPlugin).get(structure.data).getOrElse(false)
             versions.filter(v => v.startsWith("2.") || (isPlugin && v != primary))
-        }.distinct.sorted
+        }.distinct.sortBy(v => (if (v.startsWith("2.13")) 1 else 0, v))
     }
 }

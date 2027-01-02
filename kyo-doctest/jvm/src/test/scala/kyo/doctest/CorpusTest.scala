@@ -22,14 +22,9 @@ class CorpusTest extends kyo.test.Test[Any]:
             sep <- System.property[String]("path.separator", ":")
         yield Chunk.from(cp.split(sep).filter(_.nonEmpty).map(kyo.Path(_)))
 
-    // Locate a fixture file from the corpus resources directory.
-    // getClassLoader.getResource returns a java.net.URL; we convert via URI.getPath to get a filesystem path.
+    // Locate a fixture file from the corpus resources directory (supports both exploded directories and test jars).
     private def fixtureFile(name: String): kyo.Path =
-        val url = getClass.getClassLoader.getResource(s"corpus/$name")
-        if url == null then throw new IllegalArgumentException(s"corpus fixture not found: corpus/$name")
-        // url.toURI.getPath converts a file:// URL to an absolute filesystem path string.
-        kyo.Path(url.toURI.getPath)
-    end fixtureFile
+        kyo.doctest.internal.TestFixtures.resourcePath(s"corpus/$name", getClass.getClassLoader)
 
     // Helper: run Doctest.check on a file path with a fresh temp cache.
     private def runCheck[S](

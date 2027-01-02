@@ -5,6 +5,7 @@ import java.net.URL
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import sbt.util.Logger
 
@@ -28,6 +29,9 @@ import sbt.util.Logger
 private[sbt] object CodegenBridge {
 
     private val cachedCodegenLoader = new AtomicReference[ClassLoader](null)
+    // Memoize per-file SHA-256 digests keyed by (path, lastModified, length) so immutable jars
+    // on the ~33 MB Scala 3 codegen classpath are not re-read from disk on every FFI module compile.
+    private val fileDigestCache = new ConcurrentHashMap[(String, Long, Long), Array[Byte]]()
 
     /** Outcome of a single `generate` invocation.
       *
@@ -201,26 +205,43 @@ private[sbt] object CodegenBridge {
             md.update(path.getBytes(java.nio.charset.StandardCharsets.UTF_8))
             val f = new File(path)
             if (f.isFile) {
-                val in = new java.io.FileInputStream(f)
-                try md.update(readAll(in))
-                finally in.close()
+                md.update(fileSha256(f))
             } else if (f.isDirectory) {
                 val base   = f.toPath
                 val walker = Files.walk(base)
                 try {
-                    import scala.collection.JavaConverters._
-                    walker.iterator().asScala
+                    SbtCompat.toList(walker.iterator())
                         .filter(p => Files.isRegularFile(p))
-                        .toList
                         .sortBy(p => base.relativize(p).toString)
                         .foreach { p =>
                             md.update(base.relativize(p).toString.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-                            md.update(Files.readAllBytes(p))
+                            md.update(fileSha256(p.toFile))
                         }
                 } finally walker.close()
             }
         }
         md.digest().map(b => "%02x".format(b)).mkString
+    }
+
+    private def fileSha256(f: File): Array[Byte] = {
+        val key    = (f.getAbsolutePath, f.lastModified(), f.length())
+        val cached = fileDigestCache.get(key)
+        if (cached != null) cached
+        else {
+            val md  = java.security.MessageDigest.getInstance("SHA-256")
+            val in  = new java.io.FileInputStream(f)
+            val buf = new Array[Byte](65536)
+            try {
+                var n = in.read(buf)
+                while (n > 0) {
+                    md.update(buf, 0, n)
+                    n = in.read(buf)
+                }
+            } finally in.close()
+            val digest = md.digest()
+            fileDigestCache.put(key, digest)
+            digest
+        }
     }
 
     /** Version of this plugin, read from the `version.txt` resource baked into the plugin JAR at

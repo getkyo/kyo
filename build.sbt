@@ -1,5 +1,5 @@
 import WasmCrossProject.*
-import WithKyoTest._
+import WithKyoTest.*
 import com.github.sbt.git.SbtGit.GitKeys.useConsoleForROGit
 import kyo.build.ScalacOption
 import kyo.build.ScalacOptions
@@ -41,23 +41,35 @@ val compilerOptions = Set(
     ScalacOptions.advancedKindProjector
 )
 
-ThisBuild / scalaVersion := scala39Version
-publish / skip           := true
+ThisBuild / scalaVersion          := scala39Version
+LocalRootProject / publish / skip := true
+
+def classpathToFiles(cp: Classpath, conv: xsbti.FileConverter): Seq[File] =
+    cp.map(a => conv.toPath(a.data).toFile)
 
 inThisBuild(List(
     organization := "io.getkyo",
-    homepage     := Some(url("https://getkyo.io")),
-    licenses     := List("Apache-2.0" -> url("http://www.apache.org/licenses/LICENSE-2.0")),
+    homepage     := Some(uri("https://getkyo.io")),
+    licenses     := List("Apache-2.0" -> uri("http://www.apache.org/licenses/LICENSE-2.0")),
     developers   := List(
         Developer(
             "fwbrasil",
             "Flavio Brasil",
             "fwbrasil@gmail.com",
-            url("https://github.com/fwbrasil/")
+            uri("https://github.com/fwbrasil/")
         )
     ),
     resolvers += Resolver.sonatypeCentralSnapshots,
-    resolvers += Resolver.sonatypeCentralRepo("staging")
+    resolvers += Resolver.sonatypeCentralRepo("staging"),
+    // Keep dirty local versions deterministic across sbt invocations. sbt-dynver's default dirty
+    // suffix embeds a per-minute timestamp (+YYYYMMDD-HHMM), which changes on every new JVM > 60s
+    // later, busting sbt 2's CAS disk cache and rewriting kyo-ffi's native manifest (triggering
+    // downstream Zinc recompiles on no-op builds). Clean commits and release tags carry no dirty
+    // suffix and are unaffected.
+    dynverGitDescribeOutput := dynverGitDescribeOutput.value.map { out =>
+        if (out.isDirty()) out.copy(dirtySuffix = sbtdynver.GitDirtySuffix("+DIRTY"))
+        else out
+    }
 ))
 
 ThisBuild / useConsoleForROGit := (baseDirectory.value / ".git").isFile
@@ -91,16 +103,29 @@ Global / concurrentRestrictions := {
     val updateLimit = sys.env.getOrElse("SBT_UPDATE_LIMIT", "0")
     val cores       = java.lang.Runtime.getRuntime.availableProcessors()
     val isCI        = sys.env.contains("CI")
+    val isWindows   = sys.props.getOrElse("os.name", "").toLowerCase.contains("win")
     val testLimit   = 1 max (if (isCI) cores / 2 else math.ceil(cores * 0.8).toInt)
+    // Dependency resolution: serialize on Windows to avoid file-locking contention, and allow
+    // bounded parallel updates on macOS/Linux (overrideable via SBT_UPDATE_LIMIT).
+    val defaultUpdateLimit = if (isWindows) 1 else (cores / 2).max(1).min(4)
     // Forked-test cap: how many forked test JVMs run concurrently. kyo-pod splits each suite into a
     // podman fork and a docker fork (KYO_POD_RUNTIME pinning), so this bounds container-daemon
     // contention. It is a numeric, daemon-blind cap (it does NOT guarantee one fork per daemon); real
-    // CI additionally serializes via SBT_TASK_LIMIT=1 (limitAll below). 2 everywhere: each fork's heap
-    // is 5GB (Test / javaOptions), so the cap is what bounds the forks' memory on any machine.
-    val forkLimit = 2
+    // CI additionally serializes via SBT_TASK_LIMIT=1 (limitAll below). Keep 2 in CI (each fork's
+    // heap is 5GB, so two forks plus the driver fit a 16GB runner); locally scale gently with host RAM.
+    val totalRamGb =
+        java.lang.management.ManagementFactory.getOperatingSystemMXBean match {
+            case bean: com.sun.management.OperatingSystemMXBean => (bean.getTotalMemorySize / (1024L * 1024L * 1024L)).toInt
+            case _                                              => 16
+        }
+    val forkLimit =
+        if (isCI) 2
+        else if (totalRamGb >= 48) 4
+        else if (totalRamGb >= 32) 3
+        else 2
     Seq(
         Tags.limitAll(if (taskLimit != "0") taskLimit.toInt else cores),
-        Tags.limit(Tags.Update, if (updateLimit != "0") updateLimit.toInt else 1),
+        Tags.limit(Tags.Update, if (updateLimit != "0") updateLimit.toInt else defaultUpdateLimit),
         Tags.limit(Tags.Test, testLimit),
         Tags.limit(Tags.ForkedTestGroup, forkLimit),
         // Cap concurrent doctest forks. Each fork already uses dotty's internal
@@ -127,9 +152,22 @@ lazy val release17 = Seq(
 )
 
 lazy val `kyo-settings` = Seq(
-    fork               := true,
-    scalaVersion       := scala39Version,
-    crossScalaVersions := List(scala39Version),
+    fork := true,
+    // sbt 2's ForkTests passes the full classpath on the child JVM's -classpath (and therefore in
+    // `java.class.path`) only under `ClassLoaderLayeringStrategy.Raw`. Under the default
+    // `ScalaLibrary` strategy, sbt launches WorkerMain with only worker/test-interface jars on
+    // -classpath and loads project/test jars in a child URLClassLoader, breaking tests and fixtures
+    // that spawn child JVMs with `-cp java.class.path` or inspect `java.class.path` directly.
+    Test / classLoaderLayeringStrategy := ClassLoaderLayeringStrategy.Raw,
+    // sbt 2 flipped `testForkedParallel` default from false (sbt 1) to true, running multiple
+    // suites concurrently inside the same forked JVM. Kyo suites already run leaves in parallel
+    // inside kyo-test's LeafPool, while 80+ suites rely on `super.config.sequential` or mutate
+    // process-global state (System.setErr/setOut/setProperty, GuardRegistry) assuming one suite
+    // runs at a time per fork. Modules that explicitly opt into concurrent suites inside a fork
+    // (kyo-container, kyo-bench) still override this to true in their own settings.
+    Test / testForkedParallel := false,
+    scalaVersion              := scala39Version,
+    crossScalaVersions        := List(scala39Version),
     scalacOptions ++= scalacOptionTokens(compilerOptions).value,
     // Re-check every macro expansion against the compiler's tree invariants. The macros kyo does ship sit
     // where most programs land (Tag, Frame, Schema derivation, Sql `.run`, `assert`) and read trees that
@@ -148,94 +186,101 @@ lazy val `kyo-settings` = Seq(
     Test / scalacOptions --= scalacOptionTokens(Set(ScalacOptions.warnNonUnitStatement)).value,
     ivyConfigurations += ScaladocTool,
     // The tool ships its own standard library, so it can only read a module whose library it agrees
-    // with: each module documents with the scaladoc release of its own Scala version.
+    // with: each module documents with the scaladoc release of its own Scala version. JS and Wasm
+    // modules set `Compile / doc / sources := Seq.empty` and never invoke scaladoc, so skip
+    // resolving scaladoc_3 on those platforms.
     libraryDependencies ++= (
-        if (!scalaVersion.value.startsWith("3")) Nil
+        if (
+            !scalaVersion.value.startsWith("3") ||
+            crossProjectPlatform.?.value.exists(p => p == JSPlatform || p == WasmPlatform)
+        ) Nil
         else Seq("org.scala-lang" % "scaladoc_3" % scalaVersion.value % ScaladocTool.name)
     ),
     // Render the API from TASTy with a forked scaladoc rather than sbt's in-process one. Forking is
     // what bounds a tool crash to the module that provoked it: sbt's `doc` shares one JVM across
     // every module, so a single failure there takes the rest of the platform with it.
     Compile / doc := Def.task {
-        val out     = (Compile / doc / target).value
-        val log     = streams.value.log
-        val project = name.value
-        val srcs    = (Compile / doc / sources).value
-        val sep     = java.io.File.pathSeparator
-        val tool    = update.value.select(configurationFilter(ScaladocTool.name))
-        val deps    = (Compile / dependencyClasspath).value.map(_.data)
-        // `products` rather than `classDirectory`: it carries the same directories but is a task, so
-        // depending on it is what compiles this module before its TASTy is read.
-        val classes     = (Compile / products).value
-        val opts        = (Compile / doc / scalacOptions).value
-        val toolVersion = scalaVersion.value
-        // This tool reads TASTy, which only the Scala 3 series emits, so the 2.13 and 2.12 modules
-        // (the kyo-scheduler family and the sbt plugins) have nothing it can read. They document
-        // empty, the same way modules that opt out via `Compile / doc / sources := Seq.empty` do:
-        // Maven Central requires a javadoc artifact to exist, not to have content.
-        if (srcs.isEmpty || !scalaVersion.value.startsWith("3")) {
-            IO.createDirectory(out)
-            out
-        } else {
-            IO.createDirectory(out)
-            log.info(s"Documenting $project with scaladoc $toolVersion")
-            // Scaladoc reports an unresolved link and carries on with exit code 0, and `-Werror` does not
-            // reach it, so the only record is a line on stderr. `OutputStrategy.CustomOutput` redirects
-            // stdout alone, which reads back empty.
-            val docLog    = log
-            val collected = scala.collection.mutable.ListBuffer.empty[String]
-            val tee       = new sbt.util.Logger {
-                def trace(t: => Throwable): Unit                               = docLog.trace(t)
-                def success(message: => String): Unit                          = docLog.success(message)
-                def log(level: sbt.util.Level.Value, message: => String): Unit = {
-                    val line = message
-                    collected.synchronized { collected += line; () }
-                    docLog.log(if (level == sbt.util.Level.Error) sbt.util.Level.Warn else level, line)
+        Def.uncached {
+            val out     = (Compile / doc / target).value
+            val log     = streams.value.log
+            val project = name.value
+            val srcs    = (Compile / doc / sources).value
+            val sep     = java.io.File.pathSeparator
+            val tool    = update.value.select(configurationFilter(ScaladocTool.name))
+            val deps    = classpathToFiles((Compile / dependencyClasspath).value, fileConverter.value)
+            // `products` rather than `classDirectory`: it carries the same directories but is a task, so
+            // depending on it is what compiles this module before its TASTy is read.
+            val classes     = (Compile / products).value
+            val opts        = (Compile / doc / scalacOptions).value
+            val toolVersion = scalaVersion.value
+            // This tool reads TASTy, which only the Scala 3 series emits, so the 2.13 and 2.12 modules
+            // (the kyo-scheduler family and the sbt plugins) have nothing it can read. They document
+            // empty, the same way modules that opt out via `Compile / doc / sources := Seq.empty` do:
+            // Maven Central requires a javadoc artifact to exist, not to have content.
+            if (srcs.isEmpty || !scalaVersion.value.startsWith("3")) {
+                IO.createDirectory(out)
+                out
+            } else {
+                IO.createDirectory(out)
+                log.info(s"Documenting $project with scaladoc $toolVersion")
+                // Scaladoc reports an unresolved link and carries on with exit code 0, and `-Werror` does not
+                // reach it, so the only record is a line on stderr. `OutputStrategy.CustomOutput` redirects
+                // stdout alone, which reads back empty.
+                val docLog    = log
+                val collected = scala.collection.mutable.ListBuffer.empty[String]
+                val tee       = new sbt.util.Logger {
+                    def trace(t: => Throwable): Unit                               = docLog.trace(t)
+                    def success(message: => String): Unit                          = docLog.success(message)
+                    def log(level: sbt.util.Level.Value, message: => String): Unit = {
+                        val line = message
+                        collected.synchronized { collected += line; () }
+                        docLog.log(if (level == sbt.util.Level.Error) sbt.util.Level.Warn else level, line)
+                    }
                 }
-            }
-            // Named so a module that documents locally documents on a runner: the JVM default is a
-            // quarter of physical RAM, 4G beside the driver on the 16G runner that runs this.
-            val exit = Fork.java(
-                ForkOptions()
-                    .withRunJVMOptions(Vector("-Xmx2G", "-cp", tool.mkString(sep)))
-                    .withOutputStrategy(OutputStrategy.LoggedOutput(tee)),
-                Seq(
-                    "dotty.tools.scaladoc.Main",
-                    "-d",
-                    out.getAbsolutePath,
-                    "-project",
-                    project,
-                    "-classpath",
-                    deps.mkString(sep)
-                ) ++ opts ++ classes.map(_.getAbsolutePath)
-            )
-            val said = collected.synchronized(collected.toList)
-            if (exit != 0) sys.error(s"scaladoc failed for $project")
-            // Scaladoc exits 0 when handed nothing to read, so success alone does not mean a module
-            // was documented. Without this an empty api directory reaches the published javadoc jar.
-            if (PathFinder(out).allPaths.get.forall(!_.getName.endsWith(".html")))
-                sys.error(s"scaladoc produced no pages for $project")
-            // The message sits in a caret block under a `-- Warning: <file>:<line>:<col> --` header, which
-            // is the only thing carrying the position.
-            val position = """^-- (?:Warning|Error): (\S+)""".r
-            val found    = List.newBuilder[String]
-            var where    = project
-            said.foreach { raw =>
-                val line = raw.replaceAll("\\[[0-9;]*m", "")
-                position.findFirstMatchIn(line.trim).foreach(m => where = m.group(1))
-                val at = math.max(
-                    line.indexOf("Couldn't resolve a member for the given link query"),
-                    line.indexOf("Could not find any member to link for")
+                // Named so a module that documents locally documents on a runner: the JVM default is a
+                // quarter of physical RAM, 4G beside the driver on the 16G runner that runs this.
+                val exit = Fork.java(
+                    ForkOptions()
+                        .withRunJVMOptions(Vector("-Xmx2G", "-cp", tool.mkString(sep)))
+                        .withOutputStrategy(OutputStrategy.LoggedOutput(tee)),
+                    Seq(
+                        "dotty.tools.scaladoc.Main",
+                        "-d",
+                        out.getAbsolutePath,
+                        "-project",
+                        project,
+                        "-classpath",
+                        deps.mkString(sep)
+                    ) ++ opts ++ classes.map(_.getAbsolutePath)
                 )
-                if (at >= 0) found += s"$where: ${line.substring(at)}"
+                val said = collected.synchronized(collected.toList)
+                if (exit != 0) sys.error(s"scaladoc failed for $project")
+                // Scaladoc exits 0 when handed nothing to read, so success alone does not mean a module
+                // was documented. Without this an empty api directory reaches the published javadoc jar.
+                if (PathFinder(out).allPaths.get().forall(!_.getName.endsWith(".html")))
+                    sys.error(s"scaladoc produced no pages for $project")
+                // The message sits in a caret block under a `-- Warning: <file>:<line>:<col> --` header, which
+                // is the only thing carrying the position.
+                val position = """^-- (?:Warning|Error): (\S+)""".r
+                val found    = List.newBuilder[String]
+                var where    = project
+                said.foreach { raw =>
+                    val line = raw.replaceAll("\\[[0-9;]*m", "")
+                    position.findFirstMatchIn(line.trim).foreach(m => where = m.group(1))
+                    val at = math.max(
+                        line.indexOf("Couldn't resolve a member for the given link query"),
+                        line.indexOf("Could not find any member to link for")
+                    )
+                    if (at >= 0) found += s"$where: ${line.substring(at)}"
+                }
+                val unresolvedLinks = found.result()
+                if (unresolvedLinks.nonEmpty)
+                    sys.error(
+                        s"scaladoc could not resolve ${unresolvedLinks.size} link(s) in $project:" +
+                            unresolvedLinks.map(l => s"\n  $l").mkString
+                    )
+                out
             }
-            val unresolvedLinks = found.result()
-            if (unresolvedLinks.nonEmpty)
-                sys.error(
-                    s"scaladoc could not resolve ${unresolvedLinks.size} link(s) in $project:" +
-                        unresolvedLinks.map(l => s"\n  $l").mkString
-                )
-            out
         }
     }.tag(DocTag).value,
     scalacOptions += compilerOptionFailDiscard,
@@ -268,24 +313,16 @@ lazy val `kyo-settings` = Seq(
     // driver fit a 16GB box.
     Test / javaOptions += "-Xmx5g",
     doctestPredef := Seq("import kyo.*"),
-    // Scala 3.9 modules pick up kyo-doctest through Test/unmanagedJars so Test/fullClasspath
-    // dedups naturally. Scala 3.3 modules must NOT have kyo-doctest on the Test
-    // compile classpath, because its scala3-library 3.9 clashes with the module's 3.3
-    // ("package scala contains object and package with same name: caps"). For those the
-    // plugin's doctestExtraClasspath path supplies kyo-doctest at fork time only, and
-    // reconcileClasspath strips the mismatched scala3-library before the fork starts.
-    Test / unmanagedJars ++= {
-        if (scalaVersion.value == scala39Version)
-            (LocalProject("kyo-doctestJVM") / Compile / fullClasspath).value
-        else
-            Seq.empty[Attributed[File]]
-    },
-    doctestExtraClasspath := {
-        if (scalaVersion.value == scala39Version)
-            Seq.empty[File]
-        else
-            (LocalProject("kyo-doctestJVM") / Compile / fullClasspath).value.files
-    }
+    // Supply kyo-doctest at doctest fork time only, never through `Test / unmanagedJars`.
+    // Putting kyo-doctestJVM on `Test / unmanagedJars` forced every module's `Test / compile` across
+    // all platforms to compile kyo-doctestJVM and its transitive closure (kyo-system, kyo-ffi,
+    // kyo-ffi-codegen, kyo-schema-json) and leaked scala3-compiler onto every test compile classpath.
+    // `reconcileClasspath` in KyoDoctestPlugin deduplicates entries and reconciles scala3-library
+    // versions when a module builds on Scala 3.3.
+    doctestExtraClasspath := classpathToFiles(
+        (LocalProject("kyo-doctestJVM") / Compile / fullClasspath).value,
+        fileConverter.value
+    )
 )
 
 // A suite named `*LocaleTest` runs in its own fork whose default locale is Turkish, where `String.toLowerCase()` maps
@@ -293,20 +330,19 @@ lazy val `kyo-settings` = Seq(
 // on the default locale without changing the locale of the JVM the module's other suites share. Every other suite keeps
 // the module's single default fork.
 lazy val `locale-fork-settings` = Seq(
-    Test / testGrouping := {
+    Test / testGrouping := Def.uncached {
         val javaOptionsValue                   = javaOptions.value.toVector
         val envsVarsValue                      = envVars.value
         def fork(extraOptions: Vector[String]) =
             Tests.SubProcess(
-                ForkOptions(
-                    javaHome = javaHome.value,
-                    outputStrategy = outputStrategy.value,
-                    bootJars = Vector.empty,
-                    workingDirectory = Some(baseDirectory.value),
-                    runJVMOptions = javaOptionsValue ++ extraOptions,
-                    connectInput = connectInput.value,
-                    envVars = envsVarsValue
-                )
+                ForkOptions()
+                    .withJavaHome(javaHome.value)
+                    .withOutputStrategy(outputStrategy.value)
+                    .withBootJars(Vector.empty)
+                    .withWorkingDirectory(baseDirectory.value)
+                    .withRunJVMOptions(javaOptionsValue ++ extraOptions)
+                    .withConnectInput(connectInput.value)
+                    .withEnvVars(envsVarsValue)
             )
         val (localeTests, otherTests) = (Test / definedTests).value.partition(_.name.endsWith("LocaleTest"))
         val localeGroup               =
@@ -316,14 +352,16 @@ lazy val `locale-fork-settings` = Seq(
     }
 )
 
-Global / excludeLintKeys += doctestPredef
-Global / excludeLintKeys += doctestExtraClasspath
-// coverageExcludedFiles is read only under `sbt coverage ...`; a plain build would lint it as unused.
-Global / excludeLintKeys += coverageExcludedFiles
-// checkClassNames reads it per project through a dynamic ScopeFilter, which the lint cannot see.
-Global / excludeLintKeys += ClassNameCheck.classNameGroup
-// Read only by the testKyo command's diff selection, which the lint cannot see.
-Global / excludeLintKeys += TestKyo.testInputs
+Global / excludeLintKeys ++= Set[Def.KeyedInitialize[?]](
+    doctestPredef,
+    doctestExtraClasspath,
+    // coverageExcludedFiles is read only under `sbt coverage ...`; a plain build would lint it as unused.
+    coverageExcludedFiles,
+    // checkClassNames reads it per project through a dynamic ScopeFilter, which the lint cannot see.
+    ClassNameCheck.classNameGroup,
+    // Read only by the testKyo command's diff selection, which the lint cannot see.
+    TestKyo.testInputs
+)
 
 Global / onLoad := {
 
@@ -366,17 +404,35 @@ Global / onLoad := {
         def platformOf(id: String): String =
             aggregateIds.keys.find(id.endsWith).getOrElse("JVM")
         val rootId = extracted.structure.rootProject(extracted.structure.root)
-        // `skip` is a task, so it is run rather than read; every skip in this build is a constant
-        // or a function of scalaVersion, so the run costs nothing.
-        def skipsPublish(ref: ProjectRef): Boolean =
-            Project.runTask(ref / publish / skip, state) match {
-                case Some((_, sbt.Value(skipped))) => skipped
-                case _                             => false
-            }
-        val unpublished = extracted.structure.allProjectRefs
+        // Filter out already-aggregated projects before evaluating `publish / skip` so only the
+        // small unaggregated set invokes the task engine on load, and evaluate them in a single
+        // batched EvaluateTask pass instead of starting a separate task engine per project.
+        val candidates = extracted.structure.allProjectRefs
             .filterNot(ref => aggregateIds.values.exists(_ == ref.project) || ref.project == rootId)
-            .filterNot(skipsPublish)
-            .collect { case ref if !aggregated(platformOf(ref.project)).contains(ref.project) => ref.project }
+            .filterNot(ref => aggregated(platformOf(ref.project)).contains(ref.project))
+        val skippedProjects: Set[String] =
+            if (candidates.isEmpty) Set.empty
+            else {
+                val tasks = candidates.flatMap { ref =>
+                    extracted.getOpt(ref / publish / skip).map(_.map(skipped => ref.project -> skipped))
+                }
+                if (tasks.isEmpty) Set.empty
+                else {
+                    val structure = extracted.structure
+                    val combined  = sbt.std.TaskExtra.joinTasks(tasks).join
+                    val config    = EvaluateTask.extractedTaskConfig(extracted, structure, state)
+                    EvaluateTask.withStreams(structure, state) { str =>
+                        val nv = EvaluateTask.nodeView(state, str, Nil)
+                        EvaluateTask.runTask(combined, state, str, structure.index.triggers, config)(using nv) match {
+                            case (_, sbt.Result.Value(results)) => results.collect { case (id, true) => id }.toSet
+                            case _                              => Set.empty
+                        }
+                    }
+                }
+            }
+        val unpublished = candidates
+            .filterNot(ref => skippedProjects.contains(ref.project))
+            .map(_.project)
             .sorted
         if (unpublished.nonEmpty) {
             throw new IllegalStateException(
@@ -384,7 +440,8 @@ Global / onLoad := {
                     "Add each to kyoJVM/kyoJS/kyoNative/kyoWasm, or set publish / skip := true if it must not ship."
             )
         }
-        "project " + project.id :: state
+        if (extracted.currentRef.project == project.id) state
+        else "project " + project.id :: state
     }
 }
 
@@ -406,6 +463,10 @@ lazy val kyoJVM: Project = project
                 `kyo-kernel-bench`,
                 `kyo-examples`.jvm,
                 `kyo-compat-plugin`,
+                `kyo-doctest-plugin`,
+                `kyo-ffi-plugin`,
+                `kyo-test-sbt`,
+                `kyo-test-sbt-publish`,
                 `kyo-test-api`.jvm,
                 `kyo-test-runner`.jvm,
                 `kyo-test-prop`.jvm,
@@ -814,25 +875,25 @@ lazy val `kyo-scheduler` =
         .settings(
             `kyo-settings`,
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             scalacOptions ++= scalacOptionToken(ScalacOptions.source3).value,
             crossScalaVersions := List(scala33Version, scala213Version)
         )
         .jvmSettings(mimaCheck(false))
         .nativeSettings(
             `native-settings`,
-            crossScalaVersions                         := List(scala33Version),
-            libraryDependencies += "org.scala-native" %%% "scala-native-java-logging" % "1.0.0"
+            crossScalaVersions                        := List(scala33Version),
+            libraryDependencies += "org.scala-native" %% "scala-native-java-logging" % "1.0.0"
         )
         .jsSettings(
             `js-settings`,
-            libraryDependencies += "org.scala-js" %%% "scala-js-macrotask-executor" % "1.1.1"
+            libraryDependencies += "org.scala-js" %% "scala-js-macrotask-executor" % "1.1.1"
         )
         .wasmSettings(
             `wasm-settings`,
             // WASM uses the same single-threaded, event-loop scheduler as JS, which drives
             // execution through the macrotask executor.
-            libraryDependencies += "org.scala-js" %%% "scala-js-macrotask-executor" % "1.1.1"
+            libraryDependencies += "org.scala-js" %% "scala-js-macrotask-executor" % "1.1.1"
         )
 
 lazy val `kyo-scheduler-zio` = sbtcrossproject.CrossProject("kyo-scheduler-zio", file("kyo-scheduler-zio"))(JVMPlatform, NativePlatform)
@@ -842,9 +903,9 @@ lazy val `kyo-scheduler-zio` = sbtcrossproject.CrossProject("kyo-scheduler-zio",
         `kyo-settings`,
         release17,
         scalacOptions ++= scalacOptionToken(ScalacOptions.source3).value,
-        crossScalaVersions                      := List(scala33Version, scala213Version),
-        libraryDependencies += "dev.zio"       %%% "zio"       % zioVersion,
-        libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test
+        crossScalaVersions                     := List(scala33Version, scala213Version),
+        libraryDependencies += "dev.zio"       %% "zio"       % zioVersion,
+        libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test
     )
     .jvmSettings(mimaCheck(false))
     .nativeSettings(
@@ -860,9 +921,9 @@ lazy val `kyo-scheduler-pekko` =
         .settings(
             `kyo-settings`,
             release17,
-            libraryDependencies += "org.apache.pekko" %%% "pekko-actor"   % "1.7.0",
-            libraryDependencies += "org.apache.pekko" %%% "pekko-testkit" % "1.7.0"          % Test,
-            libraryDependencies += "org.scalatest"    %%% "scalatest"     % scalaTestVersion % Test
+            libraryDependencies += "org.apache.pekko" %% "pekko-actor"   % "1.7.0",
+            libraryDependencies += "org.apache.pekko" %% "pekko-testkit" % "1.7.0"          % Test,
+            libraryDependencies += "org.scalatest"    %% "scalatest"     % scalaTestVersion % Test
         )
         .jvmSettings(mimaCheck(false))
         .settings(
@@ -877,7 +938,7 @@ lazy val `kyo-scheduler-finagle` =
         .settings(
             `kyo-settings`,
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             libraryDependencies ++= {
                 if (scalaVersion.value == scala213Version)
                     Seq("com.twitter" %% "finagle-core" % "24.2.0")
@@ -912,7 +973,7 @@ lazy val `kyo-data` =
         .withKyoTest
         .settings(
             `kyo-settings`,
-            libraryDependencies += "com.lihaoyi" %%% "pprint" % "0.9.6"
+            libraryDependencies += "com.lihaoyi" %% "pprint" % "0.9.6"
         )
         .jvmSettings(mimaCheck(false))
         .nativeSettings(`native-settings`)
@@ -1004,9 +1065,11 @@ lazy val `kyo-crypto` =
         .jvmSettings(mimaCheck(false))
         .jvmConfigure(_.settings(
             doctestSources                           := Seq(baseDirectory.value / ".." / "README.md"),
-            CryptoDifferentialGen.generateJdkVectors := CryptoDifferentialGen.write(
-                baseDirectory.value / ".." / "shared" / "src" / "test" / "vectors" / "jdk-differential",
-                streams.value.log
+            CryptoDifferentialGen.generateJdkVectors := Def.uncached(
+                CryptoDifferentialGen.write(
+                    baseDirectory.value / ".." / "shared" / "src" / "test" / "vectors" / "jdk-differential",
+                    streams.value.log
+                )
             )
         ))
         .nativeSettings(`native-settings`)
@@ -1023,7 +1086,7 @@ lazy val `kyo-kernel` =
             // The kernel tests on ScalaTest, not kyo-test: kyo-test runs its leaves as fibers on
             // the scheduler the kernel powers, and the scheduler's preemption writes into the
             // stop channel and safepoint state the kernel suites assert on.
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             Test / sourceGenerators += TestVariant.generate.taskValue
         )
         .jvmSettings(
@@ -1074,8 +1137,8 @@ lazy val `kyo-prelude` =
         .in(file("kyo-prelude"))
         .settings(
             `kyo-settings`,
-            libraryDependencies += "dev.zio" %%% "zio-laws-laws" % "1.0.0-RC48" % Test,
-            libraryDependencies += "dev.zio" %%% "zio-test-sbt"  % zioVersion   % Test
+            libraryDependencies += "dev.zio" %% "zio-laws-laws" % "1.0.0-RC48" % Test,
+            libraryDependencies += "dev.zio" %% "zio-test-sbt"  % zioVersion   % Test
         )
         .jvmSettings(mimaCheck(false))
         .nativeSettings(`native-settings`)
@@ -1121,10 +1184,12 @@ lazy val `kyo-system-test-fixtures` =
         .settings(
             `kyo-settings`,
             publish / skip      := true,
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
-            ffiLibraries        := Seq(FfiLibrary(
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
+            ffiLibraries := Seq(FfiLibrary(
                 id = "kyo_system_permissions_test",
-                cSources = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.c").get,
+                cSources = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.c").get(),
                 linkLibsByOs = Map("windows" -> Seq("advapi32"))
             ))
         )
@@ -1138,17 +1203,15 @@ lazy val `kyo-system-test-fixtures` =
         .jsSettings(`js-settings`)
         .wasmSettings(`wasm-settings`)
 
-def systemNodeTestSettings(wasm: Boolean): Seq[Def.Setting[?]] = Seq(
-    Test / jsEnv := {
-        val axis          = if (wasm) "wasm" else "js"
-        val fixtureTarget = baseDirectory.value / ".." / "test-fixtures" / axis / "target"
-        val args          = List("--max_old_space_size=5120") ++ (if (wasm) List("--experimental-wasm-exnref") else Nil)
+def systemNodeTestSettings(wasm: Boolean, fixtureTarget: Def.Initialize[File]): Seq[Def.Setting[?]] = Seq(
+    Test / jsEnv := Def.uncached {
+        val args = List("--max_old_space_size=5120") ++ (if (wasm) List("--experimental-wasm-exnref") else Nil)
         new NodeJSEnv(NodeJSEnv.Config().withArgs(args).withEnv(Map(
             "NODE_PATH"                       -> (target.value / "node_modules").getAbsolutePath,
             "KYO_FFI_KYO_SYSTEM_DURABLE_PATH" ->
                 (target.value / "ffi" / ffiArtifactName("kyo_system_durable", ffiHostOsArch)).getAbsolutePath,
             "KYO_FFI_KYO_SYSTEM_PERMISSIONS_TEST_PATH" ->
-                (fixtureTarget / "ffi" / ffiArtifactName("kyo_system_permissions_test", ffiHostOsArch)).getAbsolutePath
+                (fixtureTarget.value / "ffi" / ffiArtifactName("kyo_system_permissions_test", ffiHostOsArch)).getAbsolutePath
         )))
     }
 ) ++ ffiKoffiJsBootstrap(if (wasm) "kyo-system-wasm-test" else "kyo-system-js-test")
@@ -1157,7 +1220,7 @@ def systemNodeTestSettings(wasm: Boolean): Seq[Def.Setting[?]] = Seq(
 // kyo-system's plugin compiled into ITS target, with koffi installed in this module's own.
 def systemDurableNodeTestSettings(wasm: Boolean, systemTarget: Def.Initialize[File], packageName: String): Seq[Def.Setting[?]] =
     Seq(
-        Test / jsEnv := {
+        Test / jsEnv := Def.uncached {
             val args = List("--max_old_space_size=5120") ++ (if (wasm) List("--experimental-wasm-exnref") else Nil)
             new NodeJSEnv(NodeJSEnv.Config().withArgs(args).withEnv(Map(
                 "NODE_PATH"                       -> (target.value / "node_modules").getAbsolutePath,
@@ -1176,10 +1239,12 @@ lazy val `kyo-system` =
         .withKyoTest
         .settings(
             `kyo-settings`,
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
-            ffiLibraries        := Seq(FfiLibrary(
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
+            ffiLibraries := Seq(FfiLibrary(
                 id = "kyo_system_durable",
-                cSources = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.c").get,
+                cSources = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.c").get(),
                 linkLibsByOs = Map("windows" -> Seq("advapi32", "ntdll"))
             ))
         )
@@ -1190,8 +1255,12 @@ lazy val `kyo-system` =
                 nativeConfig.value.linkingOptions ++ ffiNativeLinkingOptions.value
             )
         )
-        .jsSettings(`js-settings`, scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)), systemNodeTestSettings(false))
-        .wasmSettings(`wasm-settings`, systemNodeTestSettings(true))
+        .jsSettings(
+            `js-settings`,
+            scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)),
+            systemNodeTestSettings(false, `kyo-system-test-fixtures`.js / target)
+        )
+        .wasmSettings(`wasm-settings`, systemNodeTestSettings(true, `kyo-system-test-fixtures`.wasm / target))
 
 // FileSystem's conformance suites, one class per tier (read, write, watch), published so a backend written outside kyo runs
 // the leaves the host passes. The host's runs live in this module's tests because kyo-system cannot depend on a module that
@@ -1514,8 +1583,10 @@ lazy val `kyo-sql-sqlite` =
             `kyo-settings`,
             // Hand the plugin the codegen project's classpath, as kyo-aeron does, so a cold build compiles the
             // codegen first rather than falling back to a bundled resource absent on a clean checkout.
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
-            ffiLibraries        := {
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
+            ffiLibraries := {
                 // baseDirectory is the per-platform dir for a cross-project, so the shim and the staged SQLite
                 // source are one level up. The shim is ours and lives in the repo; SQLite's own source is staged
                 // by scripts/build-sqlite.sh. Both compile into one shared library.
@@ -1526,18 +1597,18 @@ lazy val `kyo-sql-sqlite` =
                 // scalafmt, the README doctests and the release probe, none of which compile this C. An unstaged
                 // tree therefore surfaces at ffiCompile, where cc names the file it cannot find, which is where
                 // kyo-aeron's staged archive reports the same thing.
-                val foundSources  = (sqliteStaged * "*.c").get
+                val foundSources  = (sqliteStaged * "*.c").get()
                 val stagedSources = if (foundSources.nonEmpty) foundSources else Seq(sqliteStaged / "sqlite3.c")
                 Seq(
                     FfiLibrary(
                         id = "kyo_sqlite",
-                        cSources = (sharedBase / "src" / "main" / "c" ** "*.c").get ++ stagedSources,
+                        cSources = (sharedBase / "src" / "main" / "c" ** "*.c").get() ++ stagedSources,
                         // Scala Native copies the declared C beside its own generated sources and compiles it
                         // THERE, so includeDirs does not reach it: every header the sources include has to be
                         // bundled too. Omitting sqlite3.h still built on macOS, whose SDK ships one that silently
                         // satisfied the include while the vendored sqlite3.c was linked, and failed on Linux,
                         // which has no system copy.
-                        cHeaders = (sharedBase / "src" / "main" / "c" ** "*.h").get ++ (sqliteStaged * "*.h").get,
+                        cHeaders = (sharedBase / "src" / "main" / "c" ** "*.h").get() ++ (sqliteStaged * "*.h").get(),
                         // The staged directory carries sqlite3.h, which the shim includes.
                         includeDirs = Seq(sharedBase / "src" / "main" / "c", sqliteStaged),
                         // THREADSAFE=1 because connections in a pool are handed between carrier threads.
@@ -1559,11 +1630,14 @@ lazy val `kyo-sql-sqlite` =
         .jvmSettings(
             mimaCheck(false),
             // Publish the compiled engine per platform, so a consumer needs no C toolchain.
-            kyoSqlSqliteClassifierArtifacts := ffiClassifierArtifacts(
-                "kyo-sql-sqlite",
-                (Compile / managedResources).value,
-                version.value,
-                crossTarget.value
+            kyoSqlSqliteClassifierArtifacts := Def.uncached(
+                ffiClassifierArtifacts(
+                    "kyo-sql-sqlite",
+                    (Compile / managedResources).value,
+                    version.value,
+                    crossTarget.value,
+                    fileConverter.value
+                )
             ),
             // Project-scoped `packagedArtifacts` is what publish/ci-release uploads.
             packagedArtifacts ++= kyoSqlSqliteClassifierArtifacts.value
@@ -1573,12 +1647,12 @@ lazy val `kyo-sql-sqlite` =
             scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.CommonJSModule) },
             // The driver loads its vendored library through koffi on Node, so the runtime needs both the compiled path
             // and koffi itself.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120"))
                     .withEnv(kyoSqliteFfiEnvMap(target.value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoSqliteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoSqliteKoffiInstall).value)
         )
         .nativeSettings(
             // The transitive kyo-net TLS shim needs libssl at link time even though nothing in this module
@@ -1588,12 +1662,12 @@ lazy val `kyo-sql-sqlite` =
         )
         .wasmSettings(
             `wasm-settings`,
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120", "--experimental-wasm-exnref"))
                     .withEnv(kyoSqliteFfiEnvMap(target.value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoSqliteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoSqliteKoffiInstall).value)
         )
 
 // Every platform DoltLite is built and bundled for, which is every one the build supports except Windows.
@@ -1647,8 +1721,10 @@ lazy val `kyo-sql-doltlite` =
             `kyo-settings`,
             // In-build codegen: feeds the plugin the codegen project's own classpath, so nothing has to be
             // resolved or publishLocal'd. Every other FFI module in this build does the same.
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
-            ffiLibraries        := {
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
+            ffiLibraries := {
                 // baseDirectory is the per-platform dir for a cross-project, so the staged library and the
                 // sibling module's shim are both reached from one level up.
                 val moduleBase = baseDirectory.value / ".."
@@ -1661,11 +1737,11 @@ lazy val `kyo-sql-doltlite` =
                 Seq(
                     FfiLibrary(
                         id = "kyo_doltlite",
-                        cSources = (shim ** "*.c").get,
+                        cSources = (shim ** "*.c").get(),
                         // Bundled for Native for the reason given on kyo_sqlite: the header travels with the
                         // sources or the Native compile cannot find it. doltlite.h is the staged one, and there is
                         // no system copy of it on any platform, so this fails everywhere rather than just Linux.
-                        cHeaders = (shim ** "*.h").get ++ (staged * "*.h").get,
+                        cHeaders = (shim ** "*.h").get() ++ (staged * "*.h").get(),
                         includeDirs = Seq(shim, staged),
                         // The ARCHIVE is linked by path rather than `-ldoltlite`, so the engine ends up inside the
                         // shim library instead of beside it. A dynamic link resolves at build time and then fails at
@@ -1683,11 +1759,14 @@ lazy val `kyo-sql-doltlite` =
             mimaCheck(false),
             // Publish the linked engine per platform. DoltLite ships prebuilt libraries, so unlike the vendored
             // build beside it there is no compile step a consumer could fall back on.
-            kyoSqlDoltLiteClassifierArtifacts := ffiClassifierArtifacts(
-                "kyo-sql-doltlite",
-                (Compile / managedResources).value,
-                version.value,
-                crossTarget.value
+            kyoSqlDoltLiteClassifierArtifacts := Def.uncached(
+                ffiClassifierArtifacts(
+                    "kyo-sql-doltlite",
+                    (Compile / managedResources).value,
+                    version.value,
+                    crossTarget.value,
+                    fileConverter.value
+                )
             ),
             packagedArtifacts ++= kyoSqlDoltLiteClassifierArtifacts.value
         )
@@ -1696,12 +1775,12 @@ lazy val `kyo-sql-doltlite` =
             scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.CommonJSModule) },
             // The driver loads its linked library through koffi on Node, so the runtime needs both the compiled path
             // and koffi itself, or every leaf fails on LibraryNotFound.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120"))
                     .withEnv(kyoDoltLiteFfiEnvMap(target.value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value)
         )
         .nativeSettings(
             `native-settings`,
@@ -1713,12 +1792,12 @@ lazy val `kyo-sql-doltlite` =
         )
         .wasmSettings(
             `wasm-settings`,
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120", "--experimental-wasm-exnref"))
                     .withEnv(kyoDoltLiteFfiEnvMap(target.value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value)
         )
 
 // A filesystem whose storage is a version-controlled database, so an ordinary program written against `Path` gets
@@ -1749,12 +1828,12 @@ lazy val `kyo-system-doltfs` =
             scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.CommonJSModule) },
             // On Node the fixtures need koffi plus a path to the library kyo-sql-doltlite's plugin compiled into
             // ITS target: this module declares no FFI of its own and only borrows the engine for tests.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120"))
                     .withEnv(kyoDoltLiteFfiEnvMap((`kyo-sql-doltlite`.js / target).value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value)
         )
         .nativeSettings(
             `native-settings`,
@@ -1764,11 +1843,13 @@ lazy val `kyo-system-doltfs` =
             // "library 'kyo_doltlite' not found". Compile scope stays clean, keeping this filesystem independent of
             // either engine.
             nativeConfig := {
-                val base         = nativeConfig.value
-                val cp           = (Test / dependencyClasspath).value
-                val linkExtra    = readFfiNativeManifest(cp, KyoFfiPlugin.ffiNativeLinkFlagsDir, KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir)
+                val base      = nativeConfig.value
+                val cp        = (Test / dependencyClasspath).value
+                val conv      = fileConverter.value
+                val linkExtra =
+                    readFfiNativeManifest(cp, conv, KyoFfiPlugin.ffiNativeLinkFlagsDir, KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir)
                 val compileExtra =
-                    readFfiNativeManifest(cp, KyoFfiPlugin.ffiNativeCompileFlagsDir, KyoFfiPlugin.ffiNativeInBuildCompileFlagsDir)
+                    readFfiNativeManifest(cp, conv, KyoFfiPlugin.ffiNativeCompileFlagsDir, KyoFfiPlugin.ffiNativeInBuildCompileFlagsDir)
                 // The engine archive as well: the shim compiled into this binary calls sqlite3_*, and the only
                 // copy of those is the prebuilt DoltLite the sibling module staged.
                 val archive = doltLiteNativeArchive(baseDirectory.value / ".." / ".." / "kyo-sql-doltlite")
@@ -1783,12 +1864,12 @@ lazy val `kyo-system-doltfs` =
         )
         .wasmSettings(
             `wasm-settings`,
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120", "--experimental-wasm-exnref"))
                     .withEnv(kyoDoltLiteFfiEnvMap((`kyo-sql-doltlite`.wasm / target).value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoDoltLiteKoffiInstall).value)
         )
 
 // Unpublished; it holds the suites whose SUBJECT spans both engines and so have no single-module home: the
@@ -1827,7 +1908,7 @@ lazy val `kyo-sql-tests` =
                 val battery = baseDirectory.value / ".." / ".." / "kyo-sql-conformance" / "shared" / "src" / "main" / "scala" / "kyo"
                 val out     = (Test / sourceManaged).value / "kyo" / "folded"
                 val shared  = Set("SqlBackendTest.scala", "SqlConformanceBackend.scala")
-                (battery * "*.scala").get.filterNot(f => shared(f.getName)).map { source =>
+                (battery * "*.scala").get().filterNot(f => shared(f.getName)).map { source =>
                     val copy = out / source.getName
                     IO.write(copy, IO.read(source).replaceFirst("(?m)^package kyo$", "package kyo\npackage folded"))
                     copy
@@ -1843,12 +1924,12 @@ lazy val `kyo-sql-tests` =
             // The battery registers SQLite as a backend, so this module's Node runtime has to reach the engine:
             // the library out of kyo-sql-sqlite's target, koffi out of this one. Without them every SQLite leaf
             // panics on a null facade instead of reporting an engine it could not load.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120"))
                     .withEnv(kyoSqliteFfiEnvMap((`kyo-sql-sqlite`.js / target).value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoSqliteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoSqliteKoffiInstall).value)
         )
         .nativeSettings(
             `native-settings`,
@@ -1865,12 +1946,12 @@ lazy val `kyo-sql-tests` =
         .wasmSettings(
             `wasm-settings`,
             // Same reason as the js leg above; the Wasm runtime reaches the engine through koffi as well.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120", "--experimental-wasm-exnref"))
                     .withEnv(kyoSqliteFfiEnvMap((`kyo-sql-sqlite`.wasm / target).value, target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoSqliteKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoSqliteKoffiInstall).value)
         )
 
 lazy val `kyo-core` =
@@ -1887,13 +1968,13 @@ lazy val `kyo-core` =
         .nativeSettings(`native-settings`)
         .jsSettings(
             `js-settings`,
-            libraryDependencies += ("org.scala-js" %%% "scalajs-java-logging" % "1.0.0").cross(CrossVersion.for3Use2_13),
+            libraryDependencies += ("org.scala-js" %% "scalajs-java-logging" % "1.0.0").cross(CrossVersion.for3Use2_13),
             scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.CommonJSModule) }
         )
         .wasmSettings(
             `wasm-settings`,
             // Same java.util.logging shim as JS.
-            libraryDependencies += ("org.scala-js" %%% "scalajs-java-logging" % "1.0.0").cross(CrossVersion.for3Use2_13)
+            libraryDependencies += ("org.scala-js" %% "scalajs-java-logging" % "1.0.0").cross(CrossVersion.for3Use2_13)
         )
 
 lazy val `kyo-offheap` =
@@ -1966,14 +2047,16 @@ lazy val `kyo-ffi-it` =
             // `kyo-ffi-it/test` builds the codegen first and generates the impls directly, with no
             // bundled plugin resource and no reload. External consumers leave this at its default
             // (Nil) and the plugin uses its bundled codegen resource instead.
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
             // Bundled C sources live under the shared cross-project directory; system bindings
             // (LibC/LibM/Posix) bypass the plugin and resolve to OS libraries directly.
             ffiLibraries := Seq(
                 FfiLibrary(
                     id = "kyo_it_bundled",
-                    cSources = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.c").get,
-                    cHeaders = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.h").get
+                    cSources = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.c").get(),
+                    cHeaders = (baseDirectory.value / ".." / "shared" / "src" / "main" / "c" ** "*.h").get()
                 )
             ),
             // Declared as a system library that no host installs, so `Ffi.load`'s failure path runs against a real
@@ -1989,10 +2072,10 @@ lazy val `kyo-ffi-it` =
             // The plugin's ffiCompile is a no-op on Native: the Scala Native linker handles C.
             // Build libkyo_it_bundled here and surface its directory via nativeConfig so
             // `@link("kyo_it_bundled")` bindings resolve at link time.
-            buildKyoItBundled := {
+            buildKyoItBundled := Def.uncached {
                 val log    = streams.value.log
                 val cDir   = baseDirectory.value / ".." / "shared" / "src" / "main" / "c"
-                val cSrcs  = (cDir ** "*.c").get
+                val cSrcs  = (cDir ** "*.c").get()
                 val outDir = target.value / "nativelib"
                 IO.createDirectory(outDir)
                 val osName      = sys.props.getOrElse("os.name", "").toLowerCase
@@ -2024,7 +2107,7 @@ lazy val `kyo-ffi-it` =
             // Point the JS runtime at the plugin-compiled library via KYO_FFI_<LIBID>_PATH. The os/arch/ext
             // tags mirror the plugin's own CCompiler output name so the path matches the file ffiCompile
             // wrote, including the linux-musl split and the empty (no `lib`) prefix on Windows.
-            Test / jsEnv := {
+            Test / jsEnv := Def.uncached {
                 val ffiOut = target.value / "ffi"
                 val osName = sys.props.getOrElse("os.name", "").toLowerCase
                 val osTag  =
@@ -2032,8 +2115,8 @@ lazy val `kyo-ffi-it` =
                     else if (osName.contains("win")) "windows"
                     else if (osName.contains("linux"))
                         if (
-                            new java.io.File("/lib/ld-musl-x86_64.so.1").exists()
-                            || new java.io.File("/lib/ld-musl-aarch64.so.1").exists()
+                            new java.io.File("/lib/ld-musl-x86_64.so.1").exists() ||
+                            new java.io.File("/lib/ld-musl-aarch64.so.1").exists()
                         ) "linux-musl"
                         else "linux"
                     else osName
@@ -2069,7 +2152,7 @@ lazy val `kyo-ffi-codegen` =
             Test / testFrameworks +=
                 new TestFramework("kyo.test.runner.SbtFramework"),
             Test / javaOptions += s"-Dkyo.ffi.codegen.test.classes=${(Test / classDirectory).value.getAbsolutePath}",
-            Test / javaOptions += s"-Dkyo.ffi.codegen.test.classpath=${(Test / fullClasspath).value.map(_.data.getAbsolutePath).mkString(java.io.File.pathSeparator)}"
+            Test / javaOptions += s"-Dkyo.ffi.codegen.test.classpath=${classpathToFiles((Test / fullClasspath).value, fileConverter.value).map(_.getAbsolutePath).mkString(java.io.File.pathSeparator)}"
         )
 
 lazy val `kyo-ffi-plugin` =
@@ -2080,10 +2163,18 @@ lazy val `kyo-ffi-plugin` =
         // (same as kyo-compat-plugin and kyo-doctest-plugin).
         .disablePlugins(KyoDoctestPlugin)
         .settings(
-            scalaVersion       := "2.12.21",
-            crossScalaVersions := Seq("2.12.21"),
-            name               := "kyo-ffi-plugin",
-            sbtPlugin          := true,
+            scalaVersion                  := "2.12.21",
+            crossScalaVersions            := Seq("2.12.21", "3.8.4"),
+            name                          := "kyo-ffi-plugin",
+            sbtPlugin                     := true,
+            pluginCrossBuild / sbtVersion := (scalaBinaryVersion.value match {
+                case "2.12" => "1.13.0"
+                case _      => "2.0.0"
+            }),
+            scriptedSbt := (scalaBinaryVersion.value match {
+                case "2.12" => "1.13.0"
+                case _      => sbtVersion.value
+            }),
             // Bake this plugin's version into a resource so it can resolve the matching
             // kyo-ffi-codegen (and its Scala 3 toolchain) from the user's resolvers at task time,
             // instead of bundling the ~33 MB toolchain into the published plugin JAR.
@@ -2119,7 +2210,7 @@ lazy val `kyo-ffi-plugin` =
             // resolution of kyo-ffi fails:
             //   kyo-config -> kyo-stats-registry -> kyo-data -> kyo-kernel -> kyo-prelude
             //   -> kyo-scheduler -> kyo-core -> kyo-ffi
-            scriptedDependencies := {
+            scriptedDependencies := Def.uncached {
                 val a0 = (`kyo-config`.jvm / publishLocal).value
                 val a1 = (`kyo-stats-registry`.jvm / publishLocal).value
                 val a2 = (`kyo-data`.jvm / publishLocal).value
@@ -2161,7 +2252,7 @@ lazy val `kyo-ffi-plugin` =
                     Def.task(streams.value.log.info("scripted skipped on Windows (sbt#6777 boot-server named-pipe flake)"))
                 else
                     Def.task((scripted.toTask("")).value)
-            }).value
+            }).evaluated
         )
 
 // JMH benchmarks for kyo-ffi. Separate from kyo-bench because Panama requires
@@ -2187,7 +2278,7 @@ lazy val `kyo-direct` =
         .withKyoTest
         .settings(
             `kyo-settings`,
-            libraryDependencies += "io.github.dotty-cps-async" %%% "dotty-cps-async" % "1.3.4",
+            libraryDependencies += "io.github.dotty-cps-async" %% "dotty-cps-async" % "1.3.4",
             Test / sourceGenerators += TestVariant.generate.taskValue
         )
         .jvmSettings(mimaCheck(false))
@@ -2256,12 +2347,19 @@ lazy val `kyo-tasty` =
             // loads only .tasty files in the jar; missing transitive deps produce
             // Symbol.Unresolved stubs (not TastyError entries), so errors.isEmpty holds.
             ivyConfigurations += TastyFixtureJars,
-            libraryDependencies += "com.typesafe.akka"  % "akka-actor_3"    % "2.6.20" % TastyFixtureJars intransitive (),
-            libraryDependencies += "org.apache.pekko"  %% "pekko-actor"     % "1.1.3"  % TastyFixtureJars intransitive (),
-            libraryDependencies += "org.playframework" %% "play"            % "3.0.2"  % TastyFixtureJars intransitive (),
-            libraryDependencies += "org.apache.spark"   % "spark-core_2.13" % "3.5.1"  % TastyFixtureJars intransitive (),
-            libraryDependencies += "dev.zio"           %% "zio"             % "2.0.15" % TastyFixtureJars intransitive (),
-            Test / fullClasspath ++= Attributed.blankSeq(update.value.select(configurationFilter(TastyFixtureJars.name)))
+            libraryDependencies += ("com.typesafe.akka"  % "akka-actor_3"    % "2.6.20" % TastyFixtureJars).intransitive(),
+            libraryDependencies += ("org.apache.pekko"  %% "pekko-actor"     % "1.1.3"  % TastyFixtureJars).intransitive(),
+            libraryDependencies += ("org.playframework" %% "play"            % "3.0.2"  % TastyFixtureJars).intransitive(),
+            libraryDependencies += ("org.apache.spark"   % "spark-core_2.13" % "3.5.1"  % TastyFixtureJars).intransitive(),
+            libraryDependencies += ("dev.zio"           %% "zio"             % "2.0.15" % TastyFixtureJars).intransitive(),
+            Test / fullClasspath ++= Def.uncached {
+                val conv = fileConverter.value
+                Attributed.blankSeq(
+                    update.value.select(configurationFilter(TastyFixtureJars.name)).map(f =>
+                        conv.toVirtualFile(f.toPath): xsbti.HashedVirtualFileRef
+                    )
+                )
+            }
         )
         .nativeSettings(`native-settings`)
         .jsSettings(
@@ -2315,7 +2413,7 @@ lazy val `kyo-stats-registry` =
         .settings(
             `kyo-settings`,
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             scalacOptions ++= scalacOptionToken(ScalacOptions.source3).value,
             crossScalaVersions := List(scala33Version, scala213Version)
         )
@@ -2331,7 +2429,7 @@ lazy val `kyo-config` =
         .settings(
             `kyo-settings`,
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             scalacOptions ++= scalacOptionToken(ScalacOptions.source3).value,
             crossScalaVersions := List(scala33Version, scala213Version)
         )
@@ -2343,11 +2441,11 @@ lazy val `kyo-config` =
             // test body runs. RolloutEnvTest asserts a StaticFlag rollout expression resolves against the
             // topology path Node reports, so the variable has to be in the test process environment from the
             // start rather than written by a test.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120"))
                     .withEnv(Map("KYO_ROLLOUT_PATH" -> "prod/us-east-1"))
-            )
+            ))
         )
         .wasmSettings(
             `wasm-settings`,
@@ -2356,11 +2454,11 @@ lazy val `kyo-config` =
             // must be in the wasm test process environment from the start. The wasm backend forces ESModule
             // and needs --experimental-wasm-exnref to load the WasmGC module, so this Test / jsEnv override
             // (which fully replaces wasm-settings' jsEnv) re-adds that flag alongside the env var.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120", "--experimental-wasm-exnref"))
                     .withEnv(Map("KYO_ROLLOUT_PATH" -> "prod/us-east-1"))
-            )
+            ))
         )
 
 lazy val `kyo-stats-machine` =
@@ -2372,7 +2470,9 @@ lazy val `kyo-stats-machine` =
         .withKyoTest
         .settings(
             `kyo-settings`,
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
             // MacosBindings declares library = "machine_macos", which is not a system library id
             // (ffiSystemLibraries), so it needs an explicit FfiLibrary entry naming its bundled C
             // source; LinuxBindings' library = "c" resolves through the system allowlist and needs
@@ -2417,7 +2517,7 @@ lazy val `kyo-stats-machine` =
             // unresolvable at Node runtime (@kyo/ffi-native is not installed), so koffi's load throws off
             // macOS instead of the reader degrading. The os/arch/ext tags mirror the plugin's own
             // CCompiler output name so the path matches the file it wrote, including the linux-musl split.
-            Test / jsEnv := {
+            Test / jsEnv := Def.uncached {
                 val ffiOut = target.value / "ffi"
                 val osName = sys.props.getOrElse("os.name", "").toLowerCase
                 val osTag  =
@@ -2425,8 +2525,8 @@ lazy val `kyo-stats-machine` =
                     else if (osName.contains("win")) "windows"
                     else if (osName.contains("linux"))
                         if (
-                            new java.io.File("/lib/ld-musl-x86_64.so.1").exists()
-                            || new java.io.File("/lib/ld-musl-aarch64.so.1").exists()
+                            new java.io.File("/lib/ld-musl-x86_64.so.1").exists() ||
+                            new java.io.File("/lib/ld-musl-aarch64.so.1").exists()
                         ) "linux-musl"
                         else "linux"
                     else osName
@@ -2460,7 +2560,7 @@ lazy val `kyo-stats-machine` =
             // forces ESModule, so the CommonJSModule linker line from .jsSettings is intentionally not
             // repeated here; the Test / jsEnv override fully replaces wasm-settings' jsEnv, so it re-adds
             // --experimental-wasm-exnref (the flag Node needs to load the WasmGC module).
-            Test / jsEnv := {
+            Test / jsEnv := Def.uncached {
                 val ffiOut = target.value / "ffi"
                 val osName = sys.props.getOrElse("os.name", "").toLowerCase
                 val osTag  =
@@ -2468,8 +2568,8 @@ lazy val `kyo-stats-machine` =
                     else if (osName.contains("win")) "windows"
                     else if (osName.contains("linux"))
                         if (
-                            new java.io.File("/lib/ld-musl-x86_64.so.1").exists()
-                            || new java.io.File("/lib/ld-musl-aarch64.so.1").exists()
+                            new java.io.File("/lib/ld-musl-x86_64.so.1").exists() ||
+                            new java.io.File("/lib/ld-musl-aarch64.so.1").exists()
                         ) "linux-musl"
                         else "linux"
                     else osName
@@ -2680,48 +2780,52 @@ def stagedBoringSslForceLoadLinkOpts(kyoNetBase: File): Seq[String] =
 // before tests run. Hooked on Test / compile (not Test / test) so test, testOnly,
 // and testQuick all trigger it, and it re-runs after a clean. Idempotent on the marker.
 val kyoNetKoffiInstall: Def.Initialize[Task[Unit]] = Def.task {
-    val log        = streams.value.log
-    val targetBase = target.value
-    val nodeMods   = targetBase / "node_modules"
-    val marker     = nodeMods / "koffi" / "package.json"
-    val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
-    val pjContent  = s"""{"name":"kyo-net-node-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
-    val pj         = targetBase / "package.json"
-    if (!pj.exists() || IO.read(pj) != pjContent) {
-        IO.createDirectory(targetBase)
-        IO.write(pj, pjContent)
-    }
-    if (!marker.exists()) {
-        log.info(s"[kyo-net] installing koffi@$koffiRange into $targetBase ...")
-        val rc = scala.sys.process.Process(
-            Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
-            targetBase
-        ).!
-        if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+    Def.uncached {
+        val log        = streams.value.log
+        val targetBase = target.value
+        val nodeMods   = targetBase / "node_modules"
+        val marker     = nodeMods / "koffi" / "package.json"
+        val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
+        val pjContent  = s"""{"name":"kyo-net-node-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
+        val pj         = targetBase / "package.json"
+        if (!pj.exists() || IO.read(pj) != pjContent) {
+            IO.createDirectory(targetBase)
+            IO.write(pj, pjContent)
+        }
+        if (!marker.exists()) {
+            log.info(s"[kyo-net] installing koffi@$koffiRange into $targetBase ...")
+            val rc = scala.sys.process.Process(
+                Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
+                targetBase
+            ).!
+            if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+        }
     }
 }
 
 // Koffi bootstrap for the SQLite module's Node-run test platforms, the same shape as kyoNetKoffiInstall and for the same reason: the driver
 // reaches its vendored library through koffi at first native-load, so koffi has to be in the target's node_modules before tests run.
 val kyoSqliteKoffiInstall: Def.Initialize[Task[Unit]] = Def.task {
-    val log        = streams.value.log
-    val targetBase = target.value
-    val nodeMods   = targetBase / "node_modules"
-    val marker     = nodeMods / "koffi" / "package.json"
-    val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
-    val pjContent  = s"""{"name":"kyo-sql-sqlite-node-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
-    val pj         = targetBase / "package.json"
-    if (!pj.exists() || IO.read(pj) != pjContent) {
-        IO.createDirectory(targetBase)
-        IO.write(pj, pjContent)
-    }
-    if (!marker.exists()) {
-        log.info(s"[kyo-sql-sqlite] installing koffi@$koffiRange into $targetBase ...")
-        val rc = scala.sys.process.Process(
-            Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
-            targetBase
-        ).!
-        if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+    Def.uncached {
+        val log        = streams.value.log
+        val targetBase = target.value
+        val nodeMods   = targetBase / "node_modules"
+        val marker     = nodeMods / "koffi" / "package.json"
+        val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
+        val pjContent  = s"""{"name":"kyo-sql-sqlite-node-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
+        val pj         = targetBase / "package.json"
+        if (!pj.exists() || IO.read(pj) != pjContent) {
+            IO.createDirectory(targetBase)
+            IO.write(pj, pjContent)
+        }
+        if (!marker.exists()) {
+            log.info(s"[kyo-sql-sqlite] installing koffi@$koffiRange into $targetBase ...")
+            val rc = scala.sys.process.Process(
+                Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
+                targetBase
+            ).!
+            if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+        }
     }
 }
 
@@ -2737,29 +2841,31 @@ def doltLiteNativeArchive(moduleBase: File): String =
 // Koffi bootstrap for the DoltLite module's Node-run test platforms, the same shape and reason as the two above: the driver reaches its
 // linked library through koffi at first native-load, so koffi has to be in the target's node_modules before tests run.
 val kyoDoltLiteKoffiInstall: Def.Initialize[Task[Unit]] = Def.task {
-    val log        = streams.value.log
-    val targetBase = target.value
-    val nodeMods   = targetBase / "node_modules"
-    val marker     = nodeMods / "@dolthub" / "doltlite-wasm" / "package.json"
-    val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
-    // The WebAssembly build of the engine rides along with koffi, pinned to the SAME version the native library
-    // is staged at, because the two transports must be the same engine for the suites to mean anything when they
-    // run over either one.
-    val wasmVersion = "0.50.10"
-    val pjContent   =
-        s"""{"name":"kyo-doltlite-node-test","private":true,"dependencies":{"koffi":"$koffiRange","@dolthub/doltlite-wasm":"$wasmVersion"}}"""
-    val pj = targetBase / "package.json"
-    if (!pj.exists() || IO.read(pj) != pjContent) {
-        IO.createDirectory(targetBase)
-        IO.write(pj, pjContent)
-    }
-    if (!marker.exists()) {
-        log.info(s"[kyo-doltlite] installing koffi@$koffiRange into $targetBase ...")
-        val rc = scala.sys.process.Process(
-            Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
-            targetBase
-        ).!
-        if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+    Def.uncached {
+        val log        = streams.value.log
+        val targetBase = target.value
+        val nodeMods   = targetBase / "node_modules"
+        val marker     = nodeMods / "@dolthub" / "doltlite-wasm" / "package.json"
+        val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
+        // The WebAssembly build of the engine rides along with koffi, pinned to the SAME version the native library
+        // is staged at, because the two transports must be the same engine for the suites to mean anything when they
+        // run over either one.
+        val wasmVersion = "0.50.10"
+        val pjContent   =
+            s"""{"name":"kyo-doltlite-node-test","private":true,"dependencies":{"koffi":"$koffiRange","@dolthub/doltlite-wasm":"$wasmVersion"}}"""
+        val pj = targetBase / "package.json"
+        if (!pj.exists() || IO.read(pj) != pjContent) {
+            IO.createDirectory(targetBase)
+            IO.write(pj, pjContent)
+        }
+        if (!marker.exists()) {
+            log.info(s"[kyo-doltlite] installing koffi@$koffiRange into $targetBase ...")
+            val rc = scala.sys.process.Process(
+                Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
+                targetBase
+            ).!
+            if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+        }
     }
 }
 
@@ -2826,31 +2932,37 @@ val kyoNetNativeClassifierGuard = taskKey[Unit](
   * which library families earn a classifier; a module with a single library needs none of that, so the shared shape
   * lives here and kyo-net keeps its own.
   */
-def ffiClassifierArtifacts(base: String, resources: Seq[File], version: String, out: File): Map[Artifact, File] = {
+def ffiClassifierArtifacts(
+    base: String,
+    resources: Seq[File],
+    version: String,
+    out: File,
+    conv: xsbti.FileConverter
+): Map[Artifact, xsbti.HashedVirtualFileRef] = {
     val natives = resources.filter { f =>
         (f.getName.endsWith(".so") || f.getName.endsWith(".dylib") || f.getName.endsWith(".dll")) &&
         f.getParentFile.getParentFile.getName == "native"
     }
-    def sliceJar(classifier: String, files: Seq[File]): (Artifact, File) = {
+    def sliceJar(classifier: String, files: Seq[File]): (Artifact, xsbti.HashedVirtualFileRef) = {
         val jar     = out / s"$base-$version-$classifier-natives.jar"
         val entries = files.map(f => f -> s"META-INF/native/${f.getParentFile.getName}/${f.getName}")
         IO.zip(entries, jar, None)
-        Artifact(base).withType("jar").withExtension("jar").withClassifier(Some(classifier)) -> jar
+        Artifact(base).withType("jar").withExtension("jar").withClassifier(Some(classifier)) -> conv.toVirtualFile(jar.toPath)
     }
     val perOsArch = natives.groupBy(_.getParentFile.getName).map { case (osArch, files) => sliceJar(osArch, files) }
-    val all       = if (natives.nonEmpty) Map(sliceJar("all-natives", natives)) else Map.empty[Artifact, File]
+    val all       = if (natives.nonEmpty) Map(sliceJar("all-natives", natives)) else Map.empty[Artifact, xsbti.HashedVirtualFileRef]
     perOsArch ++ all
 }
 
-val kyoSqlSqliteClassifierArtifacts = taskKey[Map[Artifact, File]](
+val kyoSqlSqliteClassifierArtifacts = taskKey[Map[Artifact, xsbti.HashedVirtualFileRef]](
     "Per-os-arch native classifier jars for the vendored SQLite build, plus the `all-natives` aggregator."
 )
 
-val kyoSqlDoltLiteClassifierArtifacts = taskKey[Map[Artifact, File]](
+val kyoSqlDoltLiteClassifierArtifacts = taskKey[Map[Artifact, xsbti.HashedVirtualFileRef]](
     "Per-os-arch native classifier jars for the linked DoltLite build, plus the `all-natives` aggregator."
 )
 
-val kyoNetClassifierArtifacts = taskKey[Map[Artifact, File]](
+val kyoNetClassifierArtifacts = taskKey[Map[Artifact, xsbti.HashedVirtualFileRef]](
     "Per-os-arch native classifier jars (transport-native `<os-arch>`, vendored-BoringSSL `<os-arch>-boringssl`) + the `all-natives` aggregator."
 )
 
@@ -2868,7 +2980,9 @@ lazy val `kyo-net` =
         // ffiCodegenClasspath feeds the plugin the codegen classpath for in-build gen.
         .settings(
             `kyo-settings`,
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
             // Only the io_uring shim needs a declared library (-luring, Linux only via linkLibsByOs; staticLink folds
             // liburing in, RI-003); the socket/epoll/kqueue bindings resolve to system libc. On Native, IoUringBindings
             // is nativeBundled: the plugin copies kyo_uring.c in; only -luring reaches the final link (Linux).
@@ -2886,9 +3000,9 @@ lazy val `kyo-net` =
                     if (staged)
                         FfiLibrary(
                             id = "kyonet_boringssl",
-                            cSources = (sharedBase / "src" / "main" / "c-boringssl" ** "*.c").get,
+                            cSources = (sharedBase / "src" / "main" / "c-boringssl" ** "*.c").get(),
                             // Track the shared header as a compile input so a change to it invalidates the cached C compile.
-                            cHeaders = (sharedBase / "src" / "main" / "c-boringssl" ** "*.h").get,
+                            cHeaders = (sharedBase / "src" / "main" / "c-boringssl" ** "*.h").get(),
                             includeDirs = Seq(stagedDir / "include"),
                             libDirs = Seq(stagedDir / "lib"),
                             linkLibs = Seq("ssl", "crypto"),
@@ -2899,7 +3013,7 @@ lazy val `kyo-net` =
                     else
                         FfiLibrary(
                             id = "kyonet_boringssl",
-                            cSources = (sharedBase / "src" / "main" / "c-boringssl-stub" ** "*.c").get,
+                            cSources = (sharedBase / "src" / "main" / "c-boringssl-stub" ** "*.c").get(),
                             osTargets = kyoNetBoringSslOsTargets
                         )
                 // System OpenSSL (kyonet_openssl): the kyo_net_openssl.c shim, registered only in the Native TLS registry
@@ -2919,8 +3033,8 @@ lazy val `kyo-net` =
                     if (isNative)
                         FfiLibrary(
                             id = "kyonet_openssl",
-                            cSources = (sharedBase / "src" / "main" / "c-openssl" ** "*.c").get,
-                            cHeaders = (sharedBase / "src" / "main" / "c-openssl" ** "*.h").get,
+                            cSources = (sharedBase / "src" / "main" / "c-openssl" ** "*.c").get(),
+                            cHeaders = (sharedBase / "src" / "main" / "c-openssl" ** "*.h").get(),
                             includeDirs = systemOpensslIncludeDirs.filter(d => (d / "openssl" / "ssl.h").exists())
                         )
                     else
@@ -2928,8 +3042,8 @@ lazy val `kyo-net` =
                 Seq(
                     FfiLibrary(
                         id = "kyonet_posix_uring",
-                        cSources = (sharedBase / "src" / "main" / "c" ** "*.c").get,
-                        cHeaders = (sharedBase / "src" / "main" / "c" ** "*.h").get,
+                        cSources = (sharedBase / "src" / "main" / "c" ** "*.c").get(),
+                        cHeaders = (sharedBase / "src" / "main" / "c" ** "*.h").get(),
                         linkLibsByOs = Map("linux" -> Seq("uring")),
                         staticLink = true
                     ),
@@ -2948,7 +3062,7 @@ lazy val `kyo-net` =
         )
         .jvmSettings(
             mimaCheck(false),
-            kyoNetNativeClassifierGuard := {
+            kyoNetNativeClassifierGuard := Def.uncached {
                 val log        = streams.value.log
                 val generated  = (Compile / managedResources).value // runs ffiPackagedNatives + the state-manifest generator
                 val stateFiles = generated.filter(f => f.getName.endsWith(".state") && f.getParentFile.getName == "library-state")
@@ -2988,19 +3102,28 @@ lazy val `kyo-net` =
                 }
                 log.info(s"[kyo-net native-guard] passed (${stateFiles.map(_.getName).mkString(", ")}).")
             },
-            Compile / packageBin := (Compile / packageBin).dependsOn(kyoNetNativeClassifierGuard).value,
-            // P2b (DECISION-P2b-classifier.md Decisions 1-3): the MAIN jar carries NO natives (pure-JVM NIO floor).
-            // The natives ship in per-os-arch classifier jars sliced from the META-INF/native/<os-arch> resource tree:
-            // the transport-native family (kyonet_posix_uring, classifier `<os-arch>`) and the vendored-BoringSSL family
-            // (kyonet_boringssl, classifier `<os-arch>-boringssl`), plus an all-natives aggregator (classifier `all-natives`).
-            Compile / packageBin / mappings := (Compile / packageBin / mappings).value.filterNot {
+            Compile / packageBin := Def.uncached((Compile / packageBin).dependsOn(kyoNetNativeClassifierGuard).value),
+            // P2b (DECISION-P2b-classifier.md Decisions 1-3): the published MAIN jar (`packageBin`) carries NO
+            // natives (pure-JVM NIO floor). The natives ship in per-os-arch classifier jars sliced from the
+            // META-INF/native/<os-arch> resource tree: the transport-native family (kyonet_posix_uring,
+            // classifier `<os-arch>`) and the vendored-BoringSSL family (kyonet_boringssl, classifier
+            // `<os-arch>-boringssl`), plus an all-natives aggregator (classifier `all-natives`).
+            // In sbt 2, in-repo test and downstream classpaths consume `packageInternal`, whose mappings
+            // default to `packageBin / mappings`; keep `packageInternal / mappings` unstripped so in-repo
+            // tests and downstream modules still load the compiled native shims (matching sbt 1's
+            // `exportJars := false` classpath behavior).
+            inConfig(Compile)(Seq(
+                packageInternal / mappings := Def.uncached(Defaults.packageBinMappings.value)
+            )),
+            Compile / packageBin / mappings := Def.uncached((Compile / packageBin / mappings).value.filterNot {
                 case (_, path) => path.startsWith("META-INF/native/")
-            },
-            kyoNetClassifierArtifacts := {
+            }),
+            kyoNetClassifierArtifacts := Def.uncached {
                 val log  = streams.value.log
                 val res  = (Compile / managedResources).value
                 val ver  = version.value
                 val out  = crossTarget.value
+                val conv = fileConverter.value
                 val base = "kyo-net"
                 // Native files in the resource tree as (os-arch, library-id, file). Layout: META-INF/native/<os-arch>/lib<id>.<ext>.
                 val nativeEntries = res.collect {
@@ -3016,11 +3139,11 @@ lazy val `kyo-net` =
                     case "kyonet_boringssl"   => Some(s"$osArch-boringssl")
                     case _                    => None // kyonet_openssl etc. is not a JVM classifier family
                 }
-                def sliceJar(classifier: String, files: Seq[File]): (Artifact, File) = {
+                def sliceJar(classifier: String, files: Seq[File]): (Artifact, xsbti.HashedVirtualFileRef) = {
                     val jar     = out / s"$base-$ver-$classifier-natives.jar"
                     val entries = files.map(f => f -> s"META-INF/native/${f.getParentFile.getName}/${f.getName}")
                     IO.zip(entries, jar, None)
-                    Artifact(base).withType("jar").withExtension("jar").withClassifier(Some(classifier)) -> jar
+                    Artifact(base).withType("jar").withExtension("jar").withClassifier(Some(classifier)) -> conv.toVirtualFile(jar.toPath)
                 }
                 val perClassifier = nativeEntries
                     .groupBy { case (osArch, libId, _) => familyClassifier(osArch, libId) }
@@ -3028,7 +3151,7 @@ lazy val `kyo-net` =
                     .toMap
                 val allNatives =
                     if (nativeEntries.nonEmpty) Map(sliceJar("all-natives", nativeEntries.map(_._3)))
-                    else Map.empty[Artifact, File]
+                    else Map.empty[Artifact, xsbti.HashedVirtualFileRef]
                 val result = perClassifier ++ allNatives
                 log.info(s"[kyo-net classifier] ${nativeEntries.size} native(s) -> ${result.keys.flatMap(_.classifier).mkString(", ")}")
                 result
@@ -3074,24 +3197,24 @@ lazy val `kyo-net` =
             `js-settings`,
             scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.CommonJSModule) },
             // Point the Node runtime at the plugin-compiled koffi natives and bootstrap koffi into node_modules before tests run.
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120"))
                     .withEnv(kyoNetFfiEnvMap(target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoNetKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoNetKoffiInstall).value)
         )
         // Wasm runs the same koffi posix transport on Node as JS (koffi is required on first use, never statically), so it needs the identical koffi bootstrap
         // and native-path env; only the NodeJSEnv args differ (the WASM backend needs `--experimental-wasm-exnref`, Node 24+, matching
         // `wasm-settings`).
         .wasmSettings(
             `wasm-settings`,
-            Test / jsEnv := new NodeJSEnv(
+            Test / jsEnv := Def.uncached(new NodeJSEnv(
                 NodeJSEnv.Config()
                     .withArgs(List("--max_old_space_size=5120", "--experimental-wasm-exnref"))
                     .withEnv(kyoNetFfiEnvMap(target.value))
-            ),
-            Test / compile := (Test / compile).dependsOn(kyoNetKoffiInstall).value
+            )),
+            Test / compile := Def.uncached((Test / compile).dependsOn(kyoNetKoffiInstall).value)
         )
 
 lazy val `kyo-aeron` =
@@ -3112,8 +3235,10 @@ lazy val `kyo-aeron` =
             // Hand the plugin the codegen project's own classpath (mirrors kyo-ffi-it) so a cold
             // build compiles the codegen first. Without it ffiGenerate falls back to the plugin's
             // bundled-resource path, absent on a clean checkout, and Ffi.load fails with ImplNotFound.
-            ffiCodegenClasspath := (LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value.map(_.data),
-            ffiLibraries        := {
+            ffiCodegenClasspath := Def.uncached(
+                classpathToFiles((LocalProject("kyo-ffi-codegen") / Compile / fullClasspath).value, fileConverter.value)
+            ),
+            ffiLibraries := {
                 // baseDirectory is the per-platform dir for a cross-project, so the shared C shim and
                 // the staged aeron archives are one level up.
                 val sharedBase  = baseDirectory.value / ".." / "shared"
@@ -3134,7 +3259,7 @@ lazy val `kyo-aeron` =
                 Seq(
                     FfiLibrary(
                         id = "kyo_aeron",
-                        cSources = (sharedBase / "src" / "main" / "c" ** "*.c").get,
+                        cSources = (sharedBase / "src" / "main" / "c" ** "*.c").get(),
                         includeDirs = Seq(
                             aeronStaged / "include" / "aeron",
                             aeronStaged / "include" / "aeronmd"
@@ -3153,8 +3278,8 @@ lazy val `kyo-aeron` =
                         // The aeron .lib is embedded by the link regardless, so Windows uses
                         // staticLink=false; the /MD above states the CRT model the archive was built with.
                         cFlags = if (isWindows) Seq("/MD") else Nil,
-                        compilerByOs = if (isWindows) Map("windows" -> "cl") else Map.empty,
-                        staticLink = !isWindows
+                        staticLink = !isWindows,
+                        compilerByOs = if (isWindows) Map("windows" -> "cl") else Map.empty
                     )
                 )
             }
@@ -3197,7 +3322,7 @@ lazy val `kyo-aeron` =
         .jsSettings(
             `js-settings`,
             scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.CommonJSModule) },
-            Test / jsEnv := {
+            Test / jsEnv := Def.uncached {
                 val targetDir = target.value
                 val ffiOut    = targetDir / "ffi"
                 val os        = sys.props.getOrElse("os.name", "").toLowerCase
@@ -3225,28 +3350,30 @@ lazy val `kyo-aeron` =
                         .withEnv(Map("KYO_FFI_KYO_AERON_PATH" -> lib.getAbsolutePath))
                 )
             },
-            Test / compile := (Test / compile).dependsOn(Def.task {
-                val log        = streams.value.log
-                val targetBase = target.value
-                val nodeMods   = targetBase / "node_modules"
-                val marker     = nodeMods / "koffi" / "package.json"
-                val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
-                val pjContent  =
-                    s"""{"name":"kyo-aeron-js-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
-                val pj = targetBase / "package.json"
-                if (!pj.exists() || IO.read(pj) != pjContent) {
-                    IO.createDirectory(targetBase)
-                    IO.write(pj, pjContent)
+            Test / compile := Def.uncached((Test / compile).dependsOn(Def.task {
+                Def.uncached {
+                    val log        = streams.value.log
+                    val targetBase = target.value
+                    val nodeMods   = targetBase / "node_modules"
+                    val marker     = nodeMods / "koffi" / "package.json"
+                    val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
+                    val pjContent  =
+                        s"""{"name":"kyo-aeron-js-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
+                    val pj = targetBase / "package.json"
+                    if (!pj.exists() || IO.read(pj) != pjContent) {
+                        IO.createDirectory(targetBase)
+                        IO.write(pj, pjContent)
+                    }
+                    if (!marker.exists()) {
+                        log.info(s"[kyo-aeron JS] installing koffi@$koffiRange into $targetBase ...")
+                        val rc = scala.sys.process.Process(
+                            Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
+                            targetBase
+                        ).!
+                        if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+                    }
                 }
-                if (!marker.exists()) {
-                    log.info(s"[kyo-aeron JS] installing koffi@$koffiRange into $targetBase ...")
-                    val rc = scala.sys.process.Process(
-                        Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
-                        targetBase
-                    ).!
-                    if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
-                }
-            }).value
+            }).value)
         )
         .wasmSettings(
             `wasm-settings`,
@@ -3254,7 +3381,7 @@ lazy val `kyo-aeron` =
             // two differences: the Wasm backend forces ESModule, so the CommonJSModule linker line is
             // not repeated; and this jsEnv fully replaces wasm-settings', so it re-adds
             // --experimental-wasm-exnref, which Node needs to load the WasmGC module.
-            Test / jsEnv := {
+            Test / jsEnv := Def.uncached {
                 val targetDir = target.value
                 val ffiOut    = targetDir / "ffi"
                 val os        = sys.props.getOrElse("os.name", "").toLowerCase
@@ -3287,28 +3414,30 @@ lazy val `kyo-aeron` =
                         ))
                 )
             },
-            Test / compile := (Test / compile).dependsOn(Def.task {
-                val log        = streams.value.log
-                val targetBase = target.value
-                val nodeMods   = targetBase / "node_modules"
-                val marker     = nodeMods / "koffi" / "package.json"
-                val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
-                val pjContent  =
-                    s"""{"name":"kyo-aeron-wasm-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
-                val pj = targetBase / "package.json"
-                if (!pj.exists() || IO.read(pj) != pjContent) {
-                    IO.createDirectory(targetBase)
-                    IO.write(pj, pjContent)
+            Test / compile := Def.uncached((Test / compile).dependsOn(Def.task {
+                Def.uncached {
+                    val log        = streams.value.log
+                    val targetBase = target.value
+                    val nodeMods   = targetBase / "node_modules"
+                    val marker     = nodeMods / "koffi" / "package.json"
+                    val koffiRange = "^2.7" // must match kyo.ffi.internal.FfiErrors.KoffiSupportedRange
+                    val pjContent  =
+                        s"""{"name":"kyo-aeron-wasm-test","private":true,"dependencies":{"koffi":"$koffiRange"}}"""
+                    val pj = targetBase / "package.json"
+                    if (!pj.exists() || IO.read(pj) != pjContent) {
+                        IO.createDirectory(targetBase)
+                        IO.write(pj, pjContent)
+                    }
+                    if (!marker.exists()) {
+                        log.info(s"[kyo-aeron Wasm] installing koffi@$koffiRange into $targetBase ...")
+                        val rc = scala.sys.process.Process(
+                            Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
+                            targetBase
+                        ).!
+                        if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
+                    }
                 }
-                if (!marker.exists()) {
-                    log.info(s"[kyo-aeron Wasm] installing koffi@$koffiRange into $targetBase ...")
-                    val rc = scala.sys.process.Process(
-                        Seq(npmCommand, "install", "--no-audit", "--no-fund", "--silent"),
-                        targetBase
-                    ).!
-                    if (rc != 0) sys.error(s"npm install koffi failed (exit $rc)")
-                }
-            }).value
+            }).value)
         )
 
 lazy val `kyo-compiler` =
@@ -3512,9 +3641,9 @@ lazy val `kyo-zio-test` =
         .dependsOn(`kyo-zio`)
         .settings(
             `kyo-settings`,
-            libraryDependencies += "dev.zio" %%% "zio"          % zioVersion,
-            libraryDependencies += "dev.zio" %%% "zio-test"     % zioVersion,
-            libraryDependencies += "dev.zio" %%% "zio-test-sbt" % zioVersion % Test
+            libraryDependencies += "dev.zio" %% "zio"          % zioVersion,
+            libraryDependencies += "dev.zio" %% "zio-test"     % zioVersion,
+            libraryDependencies += "dev.zio" %% "zio-test-sbt" % zioVersion % Test
         )
         .jsSettings(
             `js-settings`
@@ -3533,8 +3662,8 @@ lazy val `kyo-zio` =
         .withKyoTest
         .settings(
             `kyo-settings`,
-            libraryDependencies += "dev.zio" %%% "zio"         % zioVersion,
-            libraryDependencies += "dev.zio" %%% "zio-streams" % zioVersion
+            libraryDependencies += "dev.zio" %% "zio"         % zioVersion,
+            libraryDependencies += "dev.zio" %% "zio-streams" % zioVersion
         )
         .jsSettings(
             `js-settings`
@@ -3557,7 +3686,7 @@ lazy val `kyo-compat-future` =
             `kyo-settings`,
             ClassNameCheck.classNameGroup := Some("kyo-compat"),
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             // Default compile under scala39Version so unidoc reads consistent TASTy with the rest of the build.
             // `+publish` still only emits Scala 3.3 artifacts (crossScalaVersions + publish/skip guard).
             crossScalaVersions := List(scala33Version),
@@ -3595,8 +3724,8 @@ lazy val `kyo-compat-kyo` =
         .dependsOn(`kyo-core`, `kyo-data`)
         .settings(
             `kyo-settings`,
-            ClassNameCheck.classNameGroup           := Some("kyo-compat"),
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            ClassNameCheck.classNameGroup          := Some("kyo-compat"),
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             Test / unmanagedSourceDirectories += {
                 (ThisBuild / baseDirectory).value / "kyo-compat" / "test" / "shared" / "src" / "test" / "scala"
             },
@@ -3629,13 +3758,13 @@ lazy val `kyo-compat-zio` =
             `kyo-settings`,
             ClassNameCheck.classNameGroup := Some("kyo-compat"),
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
-            crossScalaVersions                      := List(scala33Version),
-            publish / skip                          := scalaVersion.value != scala33Version,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
+            crossScalaVersions                     := List(scala33Version),
+            publish / skip                         := scalaVersion.value != scala33Version,
             scalacOptions += "-Xmax-inlines:1024",
-            libraryDependencies += "dev.zio" %%% "zio"            % zioVersion,
-            libraryDependencies += "dev.zio" %%% "zio-concurrent" % zioVersion,
-            libraryDependencies += "dev.zio" %%% "zio-streams"    % zioVersion,
+            libraryDependencies += "dev.zio" %% "zio"            % zioVersion,
+            libraryDependencies += "dev.zio" %% "zio-concurrent" % zioVersion,
+            libraryDependencies += "dev.zio" %% "zio-streams"    % zioVersion,
             Test / unmanagedSourceDirectories += {
                 (ThisBuild / baseDirectory).value / "kyo-compat" / "test" / "shared" / "src" / "test" / "scala"
             },
@@ -3665,9 +3794,9 @@ lazy val `kyo-compat-ox` =
             `kyo-settings`,
             ClassNameCheck.classNameGroup := Some("kyo-compat"),
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
-            crossScalaVersions                      := List(scala33Version),
-            publish / skip                          := scalaVersion.value != scala33Version,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
+            crossScalaVersions                     := List(scala33Version),
+            publish / skip                         := scalaVersion.value != scala33Version,
             scalacOptions += "-Xmax-inlines:1024",
             libraryDependencies += "com.softwaremill.ox" %% "core" % oxVersion,
             Test / unmanagedSourceDirectories += {
@@ -3696,12 +3825,12 @@ lazy val `kyo-compat-twitter-future` =
             `kyo-settings`,
             ClassNameCheck.classNameGroup := Some("kyo-compat"),
             release17,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
-            crossScalaVersions                      := List(scala33Version),
-            publish / skip                          := scalaVersion.value != scala33Version,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
+            crossScalaVersions                     := List(scala33Version),
+            publish / skip                         := scalaVersion.value != scala33Version,
             scalacOptions += "-Xmax-inlines:1024",
             libraryDependencies += ("com.twitter" %% "util-core" % "24.2.0")
-                .exclude("org.scala-lang.modules", "scala-collection-compat_2.13"),
+                .excludeAll(ExclusionRule("org.scala-lang.modules", "scala-collection-compat_2.13")),
             Test / unmanagedSourceDirectories += {
                 (ThisBuild / baseDirectory).value / "kyo-compat" / "test" / "shared" / "src" / "test" / "scala"
             },
@@ -3767,7 +3896,7 @@ lazy val `kyo-case-app` =
         .withKyoTest
         .settings(
             `kyo-settings`,
-            libraryDependencies += "com.github.alexarchambault" %%% "case-app" % "2.1.0"
+            libraryDependencies += "com.github.alexarchambault" %% "case-app" % "2.1.0"
         )
         .jsSettings(`js-settings`)
         .nativeSettings(`native-settings`)
@@ -3809,20 +3938,19 @@ lazy val `kyo-pod` =
             // for humans to forget. Brackets ensure no collision with unit-test descriptions that
             // happen to mention "podman" or "docker" as words (e.g. "docker auto-pull progress…").
             Test / testForkedParallel := true,
-            Test / testGrouping       := {
+            Test / testGrouping       := Def.uncached {
                 val javaOptionsValue = javaOptions.value.toVector
                 val envsVarsValue    = envVars.value
                 val testSrcDirs      = (Test / unmanagedSourceDirectories).value
                 val baseFork         = (envOverrides: Map[String, String]) =>
-                    ForkOptions(
-                        javaHome = javaHome.value,
-                        outputStrategy = outputStrategy.value,
-                        bootJars = Vector.empty,
-                        workingDirectory = Some(baseDirectory.value),
-                        runJVMOptions = javaOptionsValue,
-                        connectInput = connectInput.value,
-                        envVars = envsVarsValue ++ envOverrides
-                    )
+                    ForkOptions()
+                        .withJavaHome(javaHome.value)
+                        .withOutputStrategy(outputStrategy.value)
+                        .withBootJars(Vector.empty)
+                        .withWorkingDirectory(baseDirectory.value)
+                        .withRunJVMOptions(javaOptionsValue)
+                        .withConnectInput(connectInput.value)
+                        .withEnvVars(envsVarsValue ++ envOverrides)
                 // kyo-test suites cannot be reflectively instantiated to call `testNames` (the runner owns
                 // instantiation via a thread-local). Instead, detect at config time whether the suite's source
                 // calls any of the helpers that reach a container daemon. Match actual CALLS (helper name
@@ -3833,7 +3961,7 @@ lazy val `kyo-pod` =
                     """\b(runBackendsLong|runBackendsOf|runBackendsUnchecked|runBackends|runBackendLong|runBackend|runRuntimes)\s*[{(]""".r
                 val (daemonTests, plainTests) = (Test / definedTests).value.partition { test =>
                     val simpleName = test.name.split('.').last
-                    val srcOpt     = testSrcDirs.flatMap(d => (d ** s"$simpleName.scala").get).headOption
+                    val srcOpt     = testSrcDirs.flatMap(d => (d ** s"$simpleName.scala").get()).headOption
                     srcOpt.exists(f => daemonHelperCall.findFirstIn(IO.read(f)).isDefined)
                 }
                 // Every daemon-touching suite shares ONE fork per runtime, rather than getting a fork each. The
@@ -3924,23 +4052,22 @@ lazy val `kyo-browser` =
             // a Chrome dies, and the dead-Chrome failures cascade -- the very thing the serial mode prevents.)
             Test / parallelExecution  := false,
             Test / testForkedParallel := false,
-            Test / testGrouping       := {
+            Test / testGrouping       := Def.uncached {
                 val javaOptionsValue = (Test / javaOptions).value.toVector
                 val envsVarsValue    = envVars.value
-                (Test / definedTests).value map { test =>
+                (Test / definedTests).value.map { test =>
                     Tests.Group(
                         name = test.name,
                         tests = Seq(test),
                         runPolicy = Tests.SubProcess(
-                            ForkOptions(
-                                javaHome = javaHome.value,
-                                outputStrategy = outputStrategy.value,
-                                bootJars = Vector.empty,
-                                workingDirectory = Some(baseDirectory.value),
-                                runJVMOptions = javaOptionsValue,
-                                connectInput = connectInput.value,
-                                envVars = envsVarsValue
-                            )
+                            ForkOptions()
+                                .withJavaHome(javaHome.value)
+                                .withOutputStrategy(outputStrategy.value)
+                                .withBootJars(Vector.empty)
+                                .withWorkingDirectory(baseDirectory.value)
+                                .withRunJVMOptions(javaOptionsValue)
+                                .withConnectInput(connectInput.value)
+                                .withEnvVars(envsVarsValue)
                         )
                     )
                 }
@@ -4181,23 +4308,22 @@ lazy val `kyo-ui` =
             // per-suite groups so the Chrome processes don't compete. Mirrors kyo-browser's jvmSettings.
             Test / parallelExecution  := false,
             Test / testForkedParallel := false,
-            Test / testGrouping       := {
+            Test / testGrouping       := Def.uncached {
                 val javaOptionsValue = (Test / javaOptions).value.toVector
                 val envsVarsValue    = envVars.value
-                (Test / definedTests).value map { test =>
+                (Test / definedTests).value.map { test =>
                     Tests.Group(
                         name = test.name,
                         tests = Seq(test),
                         runPolicy = Tests.SubProcess(
-                            ForkOptions(
-                                javaHome = javaHome.value,
-                                outputStrategy = outputStrategy.value,
-                                bootJars = Vector.empty,
-                                workingDirectory = Some(baseDirectory.value),
-                                runJVMOptions = javaOptionsValue,
-                                connectInput = connectInput.value,
-                                envVars = envsVarsValue
-                            )
+                            ForkOptions()
+                                .withJavaHome(javaHome.value)
+                                .withOutputStrategy(outputStrategy.value)
+                                .withBootJars(Vector.empty)
+                                .withWorkingDirectory(baseDirectory.value)
+                                .withRunJVMOptions(javaOptionsValue)
+                                .withConnectInput(connectInput.value)
+                                .withEnvVars(envsVarsValue)
                         )
                     )
                 }
@@ -4212,12 +4338,12 @@ lazy val `kyo-ui` =
         )
         .jsSettings(
             `js-settings`,
-            libraryDependencies += "org.scala-js" %%% "scalajs-dom" % "2.8.1",
+            libraryDependencies += "org.scala-js" %% "scalajs-dom" % "2.8.1",
             scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.CommonJSModule) }
         )
         .wasmSettings(
             `wasm-settings`,
-            libraryDependencies += "org.scala-js" %%% "scalajs-dom" % "2.8.1"
+            libraryDependencies += "org.scala-js" %% "scalajs-dom" % "2.8.1"
         )
 
 // The website: shared apps + page wrapper + content model + cross-platform kyo-parse Markdown
@@ -4241,7 +4367,7 @@ lazy val `kyo-website` =
             TestKyo.testInputs := {
                 val root = (ThisBuild / baseDirectory).value
                 Seq(root / "README.md", root / "build.sbt", root / "kyo.png", root / "kyo.svg") ++
-                    (root * DirectoryFilter * "README.md").get
+                    (root * DirectoryFilter * "README.md").get()
             },
             // scalameta tokenizers: JVM-only build-time Scala highlighter; must not reach the JS
             // link classpath. WebsiteBuildGraphTest enforces this placement.
@@ -4249,10 +4375,10 @@ lazy val `kyo-website` =
             // because scalameta_3 transitively pulls in trees_2.13 -> common_2.13 -> sourcecode_2.13
             // while the rest of the project uses sourcecode_3.
             libraryDependencies += ("org.scalameta" %% "scalameta" % "4.17.4")
-                .exclude("com.lihaoyi", "sourcecode_2.13"),
+                .excludeAll(ExclusionRule("com.lihaoyi", "sourcecode_2.13")),
             // The JVM tests serve the real browser bundle. Referenced by project id: `kyo-website-bundle`
             // depends on this project, so naming its val here would make this val recursive.
-            Test / test     := (Test / test).dependsOn(LocalProject("kyo-website-bundleJS") / Compile / fullLinkJS).value,
+            Test / test     := (Test / test).dependsOn(LocalProject("kyo-website-bundleJS") / Compile / fullLinkJS).evaluated,
             Test / testOnly := (Test / testOnly).dependsOn(LocalProject("kyo-website-bundleJS") / Compile / fullLinkJS).evaluated
         )
         .jsSettings(
@@ -4284,7 +4410,7 @@ lazy val `kyo-website-bundle` =
             // `js-settings` supplies is 25 MB of the 35 MB unminified bundle. The site renders English
             // only, so it links the en_US database instead.
             excludeDependencies += ExclusionRule("io.github.cquiroz", s"locales-full-currencies-db_sjs1_${scalaBinaryVersion.value}"),
-            libraryDependencies += "io.github.cquiroz" %%% "locales-minimal-en_us-db" % "1.5.4",
+            libraryDependencies += "io.github.cquiroz" %% "locales-minimal-en_us-db" % "1.5.4",
             `website-bundle-minify`
         )
 
@@ -4296,7 +4422,7 @@ lazy val `kyo-website-bundle` =
 // browser applies. js/minify/package-lock.json pins the npm tree.
 lazy val `website-bundle-minify` = Seq(
     Compile / fullLinkJS / scalaJSLinkerOutputDirectory := crossTarget.value / "kyo-website-bundle-linked",
-    Compile / fullLinkJS                                := {
+    Compile / fullLinkJS                                := Def.uncached {
         val linked      = (Compile / fullLinkJS).dependsOn(websiteBundleRelinkIfStaged).value
         val log         = streams.value.log
         val linkDir     = (Compile / fullLinkJS / scalaJSLinkerOutputDirectory).value
@@ -4343,7 +4469,7 @@ lazy val `website-bundle-minify` = Seq(
             bundle.map(outDir / _)
         }
         minify(bundle.map(linkDir / _) + (specDir / "package-lock.json"))
-        linked.put(scalaJSLinkerOutputDirectory.key, outDir)
+        linked.put(sbt.internal.util.StringAttributeKey(scalaJSLinkerOutputDirectory.key.label), outDir.getAbsolutePath)
     }
 )
 
@@ -4351,10 +4477,12 @@ lazy val `website-bundle-minify` = Seq(
 // output directory. A checkout that last linked straight into `-opt` would therefore never populate the
 // staging directory; deleting the linking report is the plugin's own trigger for a relink.
 lazy val websiteBundleRelinkIfStaged: Def.Initialize[Task[Unit]] = Def.task {
-    val linkDir = (Compile / fullLinkJS / scalaJSLinkerOutputDirectory).value
-    val report  = (Compile / fullLinkJS / streams).value.cacheDirectory / "linking-report.bin"
-    if (!(linkDir / "main.js").exists())
-        IO.delete(report)
+    Def.uncached {
+        val linkDir = (Compile / fullLinkJS / scalaJSLinkerOutputDirectory).value
+        val report  = (Compile / fullLinkJS / streams).value.cacheDirectory / "linking-report.bin"
+        if (!(linkDir / "main.js").exists())
+            IO.delete(report)
+    }
 }
 
 lazy val `kyo-examples` =
@@ -4398,37 +4526,36 @@ lazy val `kyo-bench` =
         .jvmConfigure(_.disablePlugins(KyoDoctestPlugin))
         .settings(
             `kyo-settings`,
-            publish / skip                          := true,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test,
+            publish / skip                         := true,
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test,
             // The Jmh fork runs on the background-job service's re-materialized classpath, where an
             // internal dependency travels as its packageBin jar, and kyo-net's main jar carries no
             // natives (they ship in per-platform classifier jars). Without them the transport
             // silently floors to NIO and the benches measure the floor instead of the primary posix
             // backend.
-            Jmh / unmanagedJars += {
+            Jmh / unmanagedJars += Def.uncached {
                 val artifacts = (`kyo-net`.jvm / kyoNetClassifierArtifacts).value
                 val jar       = artifacts.collectFirst { case (a, f) if a.classifier.contains("all-natives") => f }
                 Attributed.blank(jar.getOrElse(sys.error("[kyo-bench] kyo-net all-natives classifier jar was not produced")))
             },
             Test / testForkedParallel := true,
             // Forks each test suite individually
-            Test / testGrouping := {
+            Test / testGrouping := Def.uncached {
                 val javaOptionsValue = javaOptions.value.toVector
                 val envsVarsValue    = envVars.value
-                (Test / definedTests).value map { test =>
+                (Test / definedTests).value.map { test =>
                     Tests.Group(
                         name = test.name,
                         tests = Seq(test),
                         runPolicy = Tests.SubProcess(
-                            ForkOptions(
-                                javaHome = javaHome.value,
-                                outputStrategy = outputStrategy.value,
-                                bootJars = Vector.empty,
-                                workingDirectory = Some(baseDirectory.value),
-                                runJVMOptions = javaOptionsValue,
-                                connectInput = connectInput.value,
-                                envVars = envsVarsValue
-                            )
+                            ForkOptions()
+                                .withJavaHome(javaHome.value)
+                                .withOutputStrategy(outputStrategy.value)
+                                .withBootJars(Vector.empty)
+                                .withWorkingDirectory(baseDirectory.value)
+                                .withRunJVMOptions(javaOptionsValue)
+                                .withConnectInput(connectInput.value)
+                                .withEnvVars(envsVarsValue)
                         )
                     )
                 }
@@ -4557,8 +4684,13 @@ lazy val `openssl-native-settings` = Seq(
 // Delegates to KyoFfiPlugin, which owns the manifest layout and the in-build / packaged precedence. This build
 // reads them here because `native-settings` applies to every Native module, including the many that do not enable
 // KyoFfiPlugin and so have no `ffiNativeDependencyLinkingOptions` of their own.
-def readFfiNativeManifest(cp: Seq[Attributed[File]], relDir: Seq[String], inBuildRelDir: Seq[String]): Seq[String] =
-    KyoFfiPlugin.readNativeFlagManifests(cp.map(_.data), relDir, inBuildRelDir, KyoFfiPlugin.ffiManifestTargetOs)
+def readFfiNativeManifest(
+    cp: Classpath,
+    conv: xsbti.FileConverter,
+    relDir: Seq[String],
+    inBuildRelDir: Seq[String]
+): Seq[String] =
+    KyoFfiPlugin.readNativeFlagManifests(classpathToFiles(cp, conv), relDir, inBuildRelDir, KyoFfiPlugin.ffiManifestTargetOs)
 
 // Everything a Native row needs that does not assume the project is itself a Scala Native module, so
 // the kyoNative aggregate (which has no native sources, hence no Test / nativeLink to transform) can
@@ -4579,24 +4711,31 @@ lazy val `native-settings-base` = Seq(
     Test / parallelExecution                          := false,
     Test / testForkedParallel                         := false,
     Test / envVars += "SCALANATIVE_THREAD_STACK_SIZE" -> "33554432",
-    libraryDependencies += "io.github.cquiroz"       %%% "scala-java-time" % "2.7.0",
+    // scalatest-core_native0.5_3 3.2.20 depends on test-interface 0.5.10 while sbt-scala-native 0.5.13
+    // adds 0.5.13, and test-interface publishes versionScheme=strict which sbt 2 turns into an eviction error.
+    // EvictionError ignores Binary.prefix when expanding libraryDependencySchemes, so include the platform
+    // suffix in the artifact name and let `%%` expand `_3` / `_2.13`.
+    libraryDependencySchemes += "org.scala-native" %% "test-interface_native0.5" % VersionScheme.EarlySemVer,
+    libraryDependencies += "io.github.cquiroz"     %% "scala-java-time"          % "2.7.0",
     // Off-JVM these java.time/java.util types exist but carry no data (named zones, locales, currencies), so
     // resolving one throws at run time, invisible to compile and link. The tzdb artifact supplies the zones;
     // scala-java-locales falls back to the root locale and no currency data. The full CLDR data
     // (locales-full-currencies-db) stays out: on Native it registers through a static constructor the linker
     // always reaches, so any binary with it on the classpath links 40MB of tables.
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-time-tzdb" % "2.7.0",
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-locales"   % "1.5.4",
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-time-tzdb" % "2.7.0",
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-locales"   % "1.5.4",
     // A dependency's bundled FFI C (kyo-net's kyo_uring.c and TLS shims) compiles into THIS Native binary, but
     // nativeConfig does not propagate across a project dependency, so fold each dep's FFI compile/link flags in
     // here or the link fails (SSL_CTX_ctrl macro / undefined io_uring_*).
     nativeConfig := {
         val base                = nativeConfig.value
+        val conv                = fileConverter.value
         val cp                  = (Compile / dependencyClasspath).value
-        val dependencyLinkExtra = readFfiNativeManifest(cp, KyoFfiPlugin.ffiNativeLinkFlagsDir, KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir)
+        val dependencyLinkExtra =
+            readFfiNativeManifest(cp, conv, KyoFfiPlugin.ffiNativeLinkFlagsDir, KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir)
         // Scala Native 0.5.12 omits GNU-stack notes in its safepoint assembly (upstream #4956).
         // Mark Linux binaries' stacks non-executable until a release carries those notes.
-        val triple    = base.targetTriple.getOrElse(scala.scalanative.build.Discover.targetTriple(base))
+        val triple    = base.targetTriple.getOrElse(scala.scalanative.build.Discover.targetTriple(using base))
         val isLinux   = triple.split("-").contains("linux")
         val linkExtra = dependencyLinkExtra ++ (if (isLinux) Seq("-Wl,-z,noexecstack") else Nil)
         // The compile flags come from the FULL classpath, which carries this project's own manifest too: its own bundled C needs
@@ -4604,6 +4743,7 @@ lazy val `native-settings-base` = Seq(
         // own libraries are compiled in rather than linked.
         val compileExtra = readFfiNativeManifest(
             (Compile / fullClasspath).value,
+            conv,
             KyoFfiPlugin.ffiNativeCompileFlagsDir,
             KyoFfiPlugin.ffiNativeInBuildCompileFlagsDir
         )
@@ -4635,9 +4775,11 @@ lazy val `native-settings` = `native-settings-base` ++ Seq(
     //
     // Reads the environment rather than insideCI because a value transform sees no other settings; a
     // local build keeps its intermediates for the next incremental link.
-    Test / nativeLink ~= { binary =>
+    Test / nativeLink := Def.uncached {
+        val binary = (Test / nativeLink).value
         if (sys.env.contains("CI")) {
-            val workDir = binary.getParentFile / "native-test"
+            val conv    = fileConverter.value
+            val workDir = conv.toPath(binary).toFile.getParentFile / "native-test"
             IO.listFiles(workDir).filterNot(_.getName == "build-checksum").foreach(IO.delete)
         }
         binary
@@ -4648,18 +4790,18 @@ lazy val `js-settings` = Seq(
     Compile / doc / sources := Seq.empty,
     fork                    := false,
     // Node test process options are configured through jsEnv.
-    Test / javaOptions                          := Nil,
-    bspEnabled                                  := false,
-    Test / parallelExecution                    := false,
-    jsEnv                                       := new NodeJSEnv(NodeJSEnv.Config().withArgs(List("--max_old_space_size=5120"))),
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-time" % "2.7.0",
+    Test / javaOptions       := Nil,
+    bspEnabled               := false,
+    Test / parallelExecution := false,
+    jsEnv                    := Def.uncached(new NodeJSEnv(NodeJSEnv.Config().withArgs(List("--max_old_space_size=5120")))),
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-time" % "2.7.0",
     // Off-JVM these java.time/java.util types exist but carry no data (named zones, locales, currencies), so
     // resolving one throws at run time, invisible to compile and link. The tzdb artifact supplies the zones;
     // scala-java-locales falls back to the root locale and no currency data. The full CLDR data
     // (locales-full-currencies-db) stays out: on Native it registers through a static constructor the linker
     // always reaches, so any binary with it on the classpath links 40MB of tables.
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-time-tzdb" % "2.7.0",
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-locales"   % "1.5.4",
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-time-tzdb" % "2.7.0",
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-locales"   % "1.5.4",
     // CI links every module's test binary in one sbt process; retaining each module's incremental
     // linker state overflows the driver heap now that the schema family links per-format
     // binaries. Batch mode drops that state after each link: incremental relink speed is
@@ -4682,21 +4824,21 @@ lazy val `wasm-settings` = Seq(
     Test / javaOptions       := Nil,
     bspEnabled               := false,
     Test / parallelExecution := false,
-    jsEnv                    := new NodeJSEnv(
+    jsEnv                    := Def.uncached(new NodeJSEnv(
         NodeJSEnv.Config().withArgs(List(
             "--max_old_space_size=5120",
             // exnref: the WASM backend emits exnref exception-handling opcodes Node needs to load it.
             "--experimental-wasm-exnref"
         ))
-    ),
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-time" % "2.7.0",
+    )),
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-time" % "2.7.0",
     // Off-JVM these java.time/java.util types exist but carry no data (named zones, locales, currencies), so
     // resolving one throws at run time, invisible to compile and link. The tzdb artifact supplies the zones;
     // scala-java-locales falls back to the root locale and no currency data. The full CLDR data
     // (locales-full-currencies-db) stays out: on Native it registers through a static constructor the linker
     // always reaches, so any binary with it on the classpath links 40MB of tables.
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-time-tzdb" % "2.7.0",
-    libraryDependencies += "io.github.cquiroz" %%% "scala-java-locales"   % "1.5.4",
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-time-tzdb" % "2.7.0",
+    libraryDependencies += "io.github.cquiroz" %% "scala-java-locales"   % "1.5.4",
     // Same CI heap rationale as `js-settings`: the WASM rows are Scala.js links too.
     scalaJSLinkerConfig := {
         val c = scalaJSLinkerConfig.value
@@ -4708,7 +4850,7 @@ def scalacOptionToken(proposedScalacOption: ScalacOption) =
     scalacOptionTokens(Set(proposedScalacOption))
 
 def scalacOptionTokens(proposedScalacOptions: Set[ScalacOption]) = Def.setting {
-    val version = ScalaVersion.fromString(scalaVersion.value).right.get
+    val version = ScalaVersion.fromString(scalaVersion.value).fold(throw _, identity)
     ScalacOptions.tokensForVersion(version, proposedScalacOptions)
 }
 
@@ -4724,14 +4866,23 @@ def mimaCheck(failOnProblem: Boolean) =
 // Scala 2.12 sbt plugin that forks the kyo-doctest library CLI to validate Markdown fences.
 // In-tree at kyo-doctest/plugin (same layout as kyo-compat/plugin). Aggregated into kyoJVM only.
 // Behavioral tests run via `kyo-doctest-plugin/scripted`.
-lazy val `kyo-doctest-plugin` = (project in file("kyo-doctest/plugin"))
+lazy val `kyo-doctest-plugin` = project
+    .in(file("kyo-doctest/plugin"))
     .enablePlugins(SbtPlugin)
     .disablePlugins(KyoDoctestPlugin)
     .settings(
-        moduleName         := "kyo-doctest-plugin",
-        scalaVersion       := "2.12.21",
-        crossScalaVersions := Seq("2.12.21"),
-        sbtPlugin          := true,
+        moduleName                    := "kyo-doctest-plugin",
+        scalaVersion                  := "2.12.21",
+        crossScalaVersions            := Seq("2.12.21", "3.8.4"),
+        sbtPlugin                     := true,
+        pluginCrossBuild / sbtVersion := (scalaBinaryVersion.value match {
+            case "2.12" => "1.13.0"
+            case _      => "2.0.0"
+        }),
+        scriptedSbt := (scalaBinaryVersion.value match {
+            case "2.12" => "1.13.0"
+            case _      => sbtVersion.value
+        }),
         // The doctest formatter calls scalafmt-core in-process, at the version .scalafmt.conf pins, so a published plugin
         // formats exactly as scalafmtAll does and never fetches a formatter at run time.
         libraryDependencies += "org.scalameta" %% "scalafmt-core" % {
@@ -4753,13 +4904,13 @@ lazy val `kyo-doctest-plugin` = (project in file("kyo-doctest/plugin"))
         // Provide the kyo-doctest runner's built classpath to the scripted forks without ivy
         // resolution (mirrors how kyo-settings injects it into the main build's doctest fork). The
         // path is handed to each scripted sub-build, which reads it into doctestExtraClasspath.
-        scriptedDependencies := {
+        scriptedDependencies := Def.uncached {
             val compiled  = (Test / compile).value
             val published = publishLocal.value
-            val cp        = (`kyo-doctest`.jvm / Compile / fullClasspath).value.files.map(_.getAbsolutePath)
-            val cpFile    = target.value / "doctest-runner-cp.txt"
+            val cp     = classpathToFiles((`kyo-doctest`.jvm / Compile / fullClasspath).value, fileConverter.value).map(_.getAbsolutePath)
+            val cpFile = target.value / "doctest-runner-cp.txt"
             IO.write(cpFile, cp.mkString(System.lineSeparator))
-            (compiled, published)
+            val _ = (compiled, published)
             ()
         },
         // Run the scripted suite as part of the plugin's regular test task so CI gates it via
@@ -4773,7 +4924,7 @@ lazy val `kyo-doctest-plugin` = (project in file("kyo-doctest/plugin"))
                 Def.task(streams.value.log.info("scripted skipped on Windows (sbt#6777 boot-server named-pipe flake)"))
             else
                 Def.task((scripted.toTask("")).value)
-        }).value
+        }).evaluated
     )
 
 // --- kyo-compat-plugin (in-tree sbt plugin; published as artifact `kyo-compat-plugin`)
@@ -4783,7 +4934,8 @@ lazy val `kyo-doctest-plugin` = (project in file("kyo-doctest/plugin"))
 // is a single JVM artifact) so the JVM `ci-release` pass publishes it.
 // Its behavioral tests are scripted tests, bound into `test` (below) so the
 // regular testKyo 2.12 pass runs them, no bespoke CI step needed.
-lazy val `kyo-compat-plugin` = (project in file("kyo-compat/plugin"))
+lazy val `kyo-compat-plugin` = project
+    .in(file("kyo-compat/plugin"))
     .enablePlugins(SbtPlugin)
     .disablePlugins(KyoDoctestPlugin)
     .settings(
@@ -4793,8 +4945,12 @@ lazy val `kyo-compat-plugin` = (project in file("kyo-compat/plugin"))
         sbtPlugin          := true,
         // The oldest sbt 2, and the Scala it runs on (3.8.4).
         pluginCrossBuild / sbtVersion := (scalaBinaryVersion.value match {
-            case "2.12" => sbtVersion.value
+            case "2.12" => "1.13.0"
             case _      => "2.0.0"
+        }),
+        scriptedSbt := (scalaBinaryVersion.value match {
+            case "2.12" => "1.13.0"
+            case _      => sbtVersion.value
         }),
         // On sbt 1 the plugin builds on sbt-projectmatrix and sbt-platform-deps (through
         // the two crossproject plugins); sbt 2 has both built in. Pinned to the same
@@ -4817,7 +4973,7 @@ lazy val `kyo-compat-plugin` = (project in file("kyo-compat/plugin"))
                     "org.portable-scala" % "sbt-scalajs-crossproject"      % "1.4.0",
                     "org.portable-scala" % "sbt-scala-native-crossproject" % "1.4.0",
                     "org.scala-js"       % "sbt-scalajs"                   % "1.22.0",
-                    "org.scala-native"   % "sbt-scala-native"              % "0.5.12"
+                    "org.scala-native"   % "sbt-scala-native"              % "0.5.13"
                 ).map(Defaults.sbtPluginExtra(_, sbtV, scalaV))
             }
         },
@@ -4837,7 +4993,7 @@ lazy val `kyo-compat-plugin` = (project in file("kyo-compat/plugin"))
                 Def.task(streams.value.log.info("scripted skipped on Windows (sbt#6777 boot-server named-pipe flake)"))
             else
                 Def.task((scripted.toTask("")).value)
-        }).value,
+        }).evaluated,
         // Bundle the cross-binding conformance suite (kyo-compat/test + test-streams)
         // into the plugin jar as resources, plus an INDEX, so an external binding can
         // pull it in via `.compatConformance`. Copied verbatim from the canonical suite
@@ -4850,7 +5006,6 @@ lazy val `kyo-compat-plugin` = (project in file("kyo-compat/plugin"))
             val suiteTags = Map("test" -> "test", "test-streams" -> "streams")
             val buckets   = Seq("shared", "jvm", "js", "native")
             val suiteDirs = TestKyo.mainInputs.value
-            IO.delete(outDir)
             val index     = scala.collection.mutable.ArrayBuffer.empty[String]
             val generated = scala.collection.mutable.ArrayBuffer.empty[File]
             for {
@@ -4859,18 +5014,23 @@ lazy val `kyo-compat-plugin` = (project in file("kyo-compat/plugin"))
                 bucket <- buckets
                 root = suiteDir / bucket / "src" / "test" / "scala"
                 if root.exists
-                src <- (root ** "*.scala").get
+                src <- (root ** "*.scala").get()
             } {
                 val rel   = root.toPath.relativize(src.toPath).toString.replace('\\', '/')
                 val scope = s"$suiteTag-$bucket"
                 val dest  = outDir / scope / rel
-                IO.copyFile(src, dest)
+                VendoredFiles.writeIfChanged(dest, IO.read(src))
                 index += s"$scope\t$rel"
                 generated += dest
             }
             val indexFile = outDir / "INDEX"
-            IO.write(indexFile, index.sorted.mkString("\n") + "\n")
+            VendoredFiles.writeIfChanged(indexFile, index.sorted.mkString("\n") + "\n")
             generated += indexFile
+            // Prune any stale files left behind from removed conformance sources.
+            if (outDir.exists) {
+                val keep = generated.map(_.getCanonicalFile).toSet
+                (outDir ** "*").get().filter(f => f.isFile && !keep.contains(f.getCanonicalFile)).foreach(IO.delete)
+            }
             generated.toSeq
         }.taskValue
     )
@@ -4888,7 +5048,7 @@ lazy val `kyo-test-api` =
         .in(file("kyo-test/api"))
         .settings(
             `kyo-settings`,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test
         )
         .jvmSettings(
             mimaCheck(false)
@@ -4912,7 +5072,7 @@ lazy val `kyo-test-runner` =
         .in(file("kyo-test/runner"))
         .settings(
             `kyo-settings`,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test
         )
         .jvmSettings(
             mimaCheck(false),
@@ -4941,7 +5101,7 @@ lazy val `kyo-test-prop` =
         .in(file("kyo-test/prop"))
         .settings(
             `kyo-settings`,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test
         )
         .jvmSettings(
             mimaCheck(false)
@@ -4975,7 +5135,7 @@ lazy val `kyo-test-snapshot` =
         .in(file("kyo-test/snapshot"))
         .settings(
             `kyo-settings`,
-            libraryDependencies += "org.scalatest" %%% "scalatest" % scalaTestVersion % Test
+            libraryDependencies += "org.scalatest" %% "scalatest" % scalaTestVersion % Test
         )
         .jvmSettings(
             mimaCheck(false),
@@ -5009,17 +5169,32 @@ lazy val `kyo-test-sbt` =
         // runs scalafmt against unrelated blocks and fails. Disable it as the other plugin modules do.
         .disablePlugins(KyoDoctestPlugin)
         .settings(
-            name               := "sbt-kyo-test",
-            sbtPlugin          := true,
-            scalaVersion       := "2.12.21",
-            crossScalaVersions := Seq("2.12.21"),
+            name                          := "sbt-kyo-test",
+            sbtPlugin                     := true,
+            scalaVersion                  := "2.12.21",
+            crossScalaVersions            := Seq("2.12.21", "3.8.4"),
+            pluginCrossBuild / sbtVersion := (scalaBinaryVersion.value match {
+                case "2.12" => "1.13.0"
+                case _      => "2.0.0"
+            }),
+            scriptedSbt := (scalaBinaryVersion.value match {
+                case "2.12" => "1.13.0"
+                case _      => sbtVersion.value
+            }),
             // Must never lag project/plugins.sbt: a consumer who takes ScalaJSPlugin through this
             // plugin links kyo's published artifacts with these versions, and Scala.js IR is
             // forward-incompatible. Scala Native NIR has the same directional constraint.
             addSbtPlugin("org.scala-js"     % "sbt-scalajs"      % "1.22.0"),
-            addSbtPlugin("org.scala-native" % "sbt-scala-native" % "0.5.12"),
-            // Supplies platformDepsCrossVersion, which SbtKyoTestPlugin re-crosses through.
-            addSbtPlugin("org.portable-scala" % "sbt-platform-deps" % "1.0.2")
+            addSbtPlugin("org.scala-native" % "sbt-scala-native" % "0.5.13"),
+            // Supplies platformDepsCrossVersion, which SbtKyoTestPlugin re-crosses through on sbt 1.
+            libraryDependencies ++= {
+                if (scalaBinaryVersion.value != "2.12") Nil
+                else {
+                    val sbtV   = (pluginCrossBuild / sbtBinaryVersion).value
+                    val scalaV = scalaBinaryVersion.value
+                    Seq(Defaults.sbtPluginExtra("org.portable-scala" % "sbt-platform-deps" % "1.0.2", sbtV, scalaV))
+                }
+            }
         )
 
 lazy val `kyo-test-sbt-publish` =
@@ -5029,10 +5204,18 @@ lazy val `kyo-test-sbt-publish` =
         .disablePlugins(KyoDoctestPlugin)
         .dependsOn(`kyo-test-sbt`)
         .settings(
-            name                                   := "sbt-kyo-test-publish",
-            sbtPlugin                              := true,
-            scalaVersion                           := "2.12.21",
-            crossScalaVersions                     := Seq("2.12.21"),
+            name                          := "sbt-kyo-test-publish",
+            sbtPlugin                     := true,
+            scalaVersion                  := "2.12.21",
+            crossScalaVersions            := Seq("2.12.21", "3.8.4"),
+            pluginCrossBuild / sbtVersion := (scalaBinaryVersion.value match {
+                case "2.12" => "1.13.0"
+                case _      => "2.0.0"
+            }),
+            scriptedSbt := (scalaBinaryVersion.value match {
+                case "2.12" => "1.13.0"
+                case _      => sbtVersion.value
+            }),
             buildInfoKeys                          := Seq[BuildInfoKey](BuildInfoKey.map(version) { case (_, v) => ("kyoVersion", v) }),
             buildInfoPackage                       := "kyo.test.sbt",
             buildInfoObject                        := "BuildInfo",
@@ -5055,11 +5238,14 @@ lazy val `kyo-test-sbt-publish` =
                 val roots = Seq("kyo-test-runnerJVM", "kyo-test-runnerJS", "kyo-test-runnerNative")
                     .map(id => ProjectRef(build, id))
                 val closure = roots.flatMap(r => r +: deps.getOrElse(r, Nil)).distinct
+                val filter  = ScopeFilter(inProjects(closure *))
                 Def.task {
-                    publishLocal.all(ScopeFilter(inProjects(closure *))).value
-                    (`kyo-test-sbt` / publishLocal).value
-                    publishLocal.value
-                    ()
+                    Def.uncached {
+                        publishLocal.all(filter).value
+                        (`kyo-test-sbt` / publishLocal).value
+                        publishLocal.value
+                        ()
+                    }
                 }
             }.value,
             // Gate the suite through the normal test task so CI picks it up with no bespoke step.
@@ -5070,5 +5256,5 @@ lazy val `kyo-test-sbt-publish` =
                     Def.task(streams.value.log.info("scripted skipped on Windows (sbt#6777)"))
                 else
                     Def.task((scripted.toTask("")).value)
-            }).value
+            }).evaluated
         )

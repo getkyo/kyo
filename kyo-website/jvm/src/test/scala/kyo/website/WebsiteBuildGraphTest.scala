@@ -160,8 +160,12 @@ class WebsiteBuildGraphTest extends WebsiteTest:
     // any scala_meta symbol references and assert zero occurrences. The file is only present
     // after `sbt kyo-website-bundleJS/fullLinkJS`; when absent the test is cancelled (not failed).
     "zero scala_meta in bundle-opt main.js (skip when absent)" in {
-        val ver    = scala.util.Properties.versionNumberString
-        val jsPath = repoRoot() / s"kyo-website-bundle/js/target/scala-$ver/kyo-website-bundle-opt/main.js"
+        val ver        = scala.util.Properties.versionNumberString
+        val sbt2Path   = repoRoot() / s"target/out/sjs1/scala-$ver/kyo-website-bundle/kyo-website-bundle-opt/main.js"
+        val legacyPath = repoRoot() / s"kyo-website-bundle/js/target/scala-$ver/kyo-website-bundle-opt/main.js"
+        val jsPath     =
+            if sbt2Path.unsafe.exists()(using summon[AllowUnsafe], Frame.internal).getOrThrow then sbt2Path
+            else legacyPath
         if !jsPath.unsafe.exists()(using summon[AllowUnsafe], Frame.internal).getOrThrow then
             cancel("Bundle-opt check skipped: bundle-opt main.js not present (run fullLinkJS first)")
         else

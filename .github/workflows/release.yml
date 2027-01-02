@@ -107,13 +107,13 @@ jobs:
           mkdir -p natives-out
           # Repo-wide: whatever any FFI module built for this os-arch. The publish host sorts out which
           # module gets which, by library id, through ffiPrebuiltPool.
-          find . -path '*/target/ffi/lib*-darwin-*.dylib' -exec cp -n {} natives-out/ \;
+          find . \( -path '*/target/ffi/lib*-darwin-*.dylib' -o -path '*/target/*/ffi/lib*-darwin-*.dylib' \) -exec cp -n {} natives-out/ \;
           test -n "$(ls -A natives-out)" || { echo "producer natives-darwin built nothing" >&2; exit 1; }
           # Every collected file must actually be a Mach-O object. Per-module completeness is checked at
           # publish time by ffiPackagingCheck, which knows what each module requires; this step only
           # guarantees the producer did its job and produced the right kind of file.
           for f in natives-out/*; do
-            file "$f" | grep -qi 'Mach-O' || { echo "$f is not a Mach-O object" >&2; exit 1; }
+            grep -qi 'Mach-O' < <(file "$f") || { echo "$f is not a Mach-O object" >&2; exit 1; }
           done
           ls -l natives-out
       - uses: actions/upload-artifact@v7
@@ -183,7 +183,7 @@ jobs:
             set -euo pipefail
             scripts/sbt.sh tool -Dplatform=JVM ffiCompileAll
             mkdir -p natives-out
-            find . -path '*/target/ffi/lib*-linux-x86_64.so' -exec cp -n {} natives-out/ \;
+            find . \( -path '*/target/ffi/lib*-linux-x86_64.so' -o -path '*/target/*/ffi/lib*-linux-x86_64.so' \) -exec cp -n {} natives-out/ \;
       # The musl trees are staged inside the container below, so this restores only; the saves
       # follow the container step, keyed from these outputs. SQLite is one tree for both legs and the
       # glibc call above already staged it, so the container's script takes its stamp fast path.
@@ -230,7 +230,7 @@ jobs:
               bash kyo-sql-doltlite/scripts/build-doltlite.sh
               bash scripts/sbt.sh tool -Dplatform=JVM ffiCompileAll
               mkdir -p natives-out
-              find . -path "*/target/ffi/lib*-linux-musl-x86_64.so" -exec cp -n {} natives-out/ \;
+              find . \( -path "*/target/ffi/lib*-linux-musl-x86_64.so" -o -path "*/target/*/ffi/lib*-linux-musl-x86_64.so" \) -exec cp -n {} natives-out/ \;
             '
       # Push to main only, as every cache save: a tag or /release run would write a scope nothing reads.
       - if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.natives-musl.outputs.boringssl-hit != 'true' }}
@@ -255,7 +255,7 @@ jobs:
           # Per-module completeness is checked at publish time by ffiPackagingCheck, which knows what
           # each module requires; here we only prove the producer ran and emitted ELF objects.
           for f in natives-out/*; do
-            file "$f" | grep -qi 'ELF' || { echo "$f is not an ELF object" >&2; exit 1; }
+            grep -qi 'ELF' < <(file "$f") || { echo "$f is not an ELF object" >&2; exit 1; }
           done
           ls -l natives-out
           bash scripts/glibc-ceiling-check.sh natives-out/*
@@ -324,7 +324,7 @@ jobs:
             set -euo pipefail
             scripts/sbt.sh tool -Dplatform=JVM ffiCompileAll
             mkdir -p natives-out
-            find . -path '*/target/ffi/lib*-linux-aarch64.so' -exec cp -n {} natives-out/ \;
+            find . \( -path '*/target/ffi/lib*-linux-aarch64.so' -o -path '*/target/*/ffi/lib*-linux-aarch64.so' \) -exec cp -n {} natives-out/ \;
       # The musl trees are staged inside the container below, so this restores only; the saves
       # follow the container step, keyed from these outputs. SQLite is one tree for both legs and the
       # glibc call above already staged it, so the container's script takes its stamp fast path.
@@ -365,7 +365,7 @@ jobs:
               bash kyo-sql-doltlite/scripts/build-doltlite.sh
               bash scripts/sbt.sh tool -Dplatform=JVM ffiCompileAll
               mkdir -p natives-out
-              find . -path "*/target/ffi/lib*-linux-musl-aarch64.so" -exec cp -n {} natives-out/ \;
+              find . \( -path "*/target/ffi/lib*-linux-musl-aarch64.so" -o -path "*/target/*/ffi/lib*-linux-musl-aarch64.so" \) -exec cp -n {} natives-out/ \;
             '
       # Push to main only, as every cache save: a tag or /release run would write a scope nothing reads.
       - if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.natives-musl.outputs.boringssl-hit != 'true' }}
@@ -390,7 +390,7 @@ jobs:
           # Per-module completeness is checked at publish time by ffiPackagingCheck, which knows what
           # each module requires; here we only prove the producer ran and emitted ELF objects.
           for f in natives-out/*; do
-            file "$f" | grep -qi 'ELF' || { echo "$f is not an ELF object" >&2; exit 1; }
+            grep -qi 'ELF' < <(file "$f") || { echo "$f is not an ELF object" >&2; exit 1; }
           done
           ls -l natives-out
           bash scripts/glibc-ceiling-check.sh natives-out/*
@@ -496,6 +496,16 @@ jobs:
         with:
           distribution: microsoft
           java-version: '25'
+      - name: Set up sbt (Windows arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sbt_ver="$(sed -n 's/^sbt.version=//p' project/build.properties | tr -d '\r')"
+          tmp_unix="$(cygpath -u "$RUNNER_TEMP")"
+          . scripts/fetch-lib.sh
+          fetch_url "https://github.com/sbt/sbt/releases/download/v${sbt_ver}/sbt-${sbt_ver}.tgz" "$tmp_unix/sbt.tgz"
+          tar -xzf "$tmp_unix/sbt.tgz" -C "$tmp_unix"
+          cygpath -w "$tmp_unix/sbt/bin" >> "$GITHUB_PATH"
       - uses: ./.github/actions/windows-native-setup
         with:
           os-arch: windows-aarch64
@@ -605,26 +615,16 @@ jobs:
           PGP_SECRET: ${{ secrets.PGP_SECRET }}
           SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
           SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
-      # The pre-sonaRelease belt (DECISION-P2b Decision 5): fail the release if any kyo-net library the
-      # state manifest declares `native`/`prebuilt` has no real native in the merged resource tree, or if
-      # any classifier would ship a `stub`. Runs against the shared pool the JVM stage sliced, so it
-      # validates the full cross-os-arch set, not just this host's.
-      - name: Native classifier completeness guard (pre-release belt)
+      # The pre-sonaRelease belt: fail the release if any kyo-net library the state manifest declares
+      # `native`/`prebuilt` has no real native in the merged resource tree, if any classifier would
+      # ship a `stub`, or if any FFI module's staged native set fails format/completeness checks on
+      # JVM or JS. The JVM classifier guard and JVM FFI packaging check share one sbt session.
+      - name: Native classifier and FFI packaging guards (pre-release belt)
         shell: bash
         run: |
           scripts/sbt.sh tool -Dplatform=JVM \
             'set ThisBuild / ffiPrebuiltPool := Some(file("ffi-prebuilt"))' \
-            kyo-netJVM/kyoNetNativeClassifierGuard
-      # Every FFI module, on both publishing platforms: each staged native must match the platform
-      # directory it sits in (read from the object-file magic, not the path), and each library must have a
-      # native for every platform its own osTargets say it builds for. The required set is DERIVED per
-      # module (ffiReleasePlatforms), so this step names no module and a new FFI module is covered the day
-      # it is added. RC6 shipped kyo-stats-machine with one native, the macOS shim compiled on the Linux
-      # runner and filed under linux-x86_64, so no Mac could read a single host metric and nothing said so.
-      - name: FFI native packaging guard, every module (pre-release belt)
-        shell: bash
-        run: |
-          scripts/sbt.sh tool -Dplatform=JVM 'set ThisBuild / ffiPrebuiltPool := Some(file("ffi-prebuilt"))' ffiPackagingCheckAll
+            'kyo-netJVM/kyoNetNativeClassifierGuard; ffiPackagingCheckAll'
           scripts/sbt.sh tool -Dplatform=JS  'set ThisBuild / ffiPrebuiltPool := Some(file("ffi-prebuilt"))' ffiPackagingCheckAll
       # Phase 2: upload and publish the whole staged bundle as ONE Central Portal deployment. Single
       # attempt: re-uploading would collide on the portal. It bundles target/sona-staging and does not

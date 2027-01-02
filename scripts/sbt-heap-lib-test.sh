@@ -42,7 +42,7 @@ case "$detected" in ''|*[!0-9]*) check "this machine's memory is detected as a n
 rm -f "$test_dir/sbt-args"
 PATH="$test_dir/bin:$PATH" SBT_HEAP_MEMORY_MB=16384 "$script_dir/sbt.sh" publish -Dplatform=JVM +publishLocal 2>/dev/null
 check "sbt.sh starts sbt with the role's heap first" "$(cat "$test_dir/sbt-args" 2>/dev/null)" \
-    "$(SBT_HEAP_MEMORY_MB=16384 sbt_heap publish) -Dplatform=JVM +publishLocal"
+    "--server $(SBT_HEAP_MEMORY_MB=16384 sbt_heap publish) -Dplatform=JVM +publishLocal"
 
 PATH="$test_dir/bin:$PATH" SBT_OPTS="-Dx=1 -XX:+UseSerialGC" "$script_dir/sbt.sh" compile about 2>/dev/null
 check "sbt.sh starts sbt with no inherited SBT_OPTS, whose options would follow the role's heap" \

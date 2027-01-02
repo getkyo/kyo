@@ -44,7 +44,7 @@ The CLI is `WebsiteMain`, a `KyoApp` that drives `WebsiteGenerator.emit`. It tak
 | `--repo-root <dir>` | Repo root, used to locate `kyo.png` and `kyo-website/assets/kyo.ico`. When absent, the root is discovered by walking up from the working directory to the nearest ancestor holding a `build.sbt`. |
 | `--bundle-dir <dir>` | Directory holding the compiled `main.js`. Optional. |
 
-> **Note:** When `--bundle-dir` is absent (the deploy default), the generator discovers the bundle under `<repo-root>/kyo-website-bundle/js/target/scala-<version>/`, choosing the `fullLinkJS` `-opt` output with sorted-deterministic discovery so a stale `-fastopt` directory never wins. This is why step 1 (`fullLinkJS`) must run before step 2: a missing `main.js` raises a `WebsiteEmitException`, so a missing bundle fails the build loudly rather than emitting a site with a broken script reference.
+> **Note:** When `--bundle-dir` is absent (the deploy default), the generator discovers the bundle under `<repo-root>/target/out/sjs1/scala-<version>/kyo-website-bundle/` (falling back to `<repo-root>/kyo-website-bundle/js/target/scala-<version>/`), choosing the `fullLinkJS` `-opt` output with sorted-deterministic discovery so a stale `-fastopt` directory never wins. This is why step 1 (`fullLinkJS`) must run before step 2: a missing `main.js` raises a `WebsiteEmitException`, so a missing bundle fails the build loudly rather than emitting a site with a broken script reference.
 
 `emit` writes one output tree. For each documentation version under a route `<prefix>` (the version's own tag, e.g. `v1.0.0-RC2`, plus the duplicated `latest`), it writes the page HTML, the raw Markdown the client fetches, and the pre-rendered article each docs route serves:
 

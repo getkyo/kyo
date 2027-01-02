@@ -14,13 +14,12 @@ FROM quay.io/podman/stable:v4.9.4
 
 USER root
 
-# JDK + sbt + utilities. JDK 21 is fine for Scala 3 builds; what we're reproducing
-# (rootless-podman behaviour) doesn't depend on the JDK version.
+# JDK 25 + sbt 2.x + utilities.
 RUN dnf install -y --setopt=install_weak_deps=False \
-        java-21-openjdk-headless \
+        java-25-openjdk-headless \
         git tar gzip findutils which procps-ng rsync \
         iptables iptables-nft \
-    && curl -fLsS https://github.com/sbt/sbt/releases/download/v1.10.0/sbt-1.10.0.tgz \
+    && curl -fLsS https://github.com/sbt/sbt/releases/download/v2.1.4/sbt-2.1.4.tgz \
        | tar xz -C /opt \
     && ln -s /opt/sbt/bin/sbt /usr/local/bin/sbt \
     && dnf clean all

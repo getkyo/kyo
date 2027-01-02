@@ -13,7 +13,12 @@ lazy val root = (project in file("."))
     .settings(
         ffiLibraryId := "je_lib",
         ffiCSources  := Seq(baseDirectory.value / "src" / "main" / "c" / "je_lib.c"),
-        libraryDependencies += "io.getkyo" %%% "kyo-ffi" % sys.props("kyo.version"),
+        libraryDependencies += (
+            if (sbtVersion.value.startsWith("2."))
+                "io.getkyo" %% "kyo-ffi" % sys.props("kyo.version")
+            else
+                ("io.getkyo" % "kyo-ffi" % sys.props("kyo.version")).cross(CrossVersion.binaryWith("sjs1_", ""))
+        ),
         scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)),
         scalaJSUseMainModuleInitializer := true
     )

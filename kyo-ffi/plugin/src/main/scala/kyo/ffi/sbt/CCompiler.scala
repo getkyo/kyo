@@ -4,7 +4,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Paths
 import sbt.util.Logger
-import sys.process._
+import sys.process.*
 
 /** Driver for invoking a C compiler to produce a platform-native shared library.
   *

@@ -4,6 +4,8 @@ import java.io.File
 import java.nio.file.Files
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import sbt.IO
+import sbt.io.syntax.*
 
 /** Artifact attribution and prebuilt staging, the two pieces that decide WHICH library and WHICH
   * platform a native is packaged as.
@@ -235,6 +237,87 @@ class KyoFfiPluginTest extends AnyFunSuite with Matchers {
 
     test("partitionPortableFlags: a system link lib with the same spelling as no vendored lib is kept") {
         KyoFfiPlugin.partitionPortableFlags(Seq("-lssl"), Set("crypto"))._1 shouldBe Seq("-lssl")
+    }
+
+    private def writeJar(dest: File, entries: Seq[(String, String)]): Unit = {
+        IO.createDirectory(dest.getParentFile)
+        val zos = new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(dest))
+        try {
+            entries.foreach { case (path, content) =>
+                zos.putNextEntry(new java.util.zip.ZipEntry(path))
+                zos.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        } finally zos.close()
+    }
+
+    test("readNativeFlagManifests: reads in-build flags from sibling classes dir for sbt 2 exported jars") {
+        IO.withTemporaryDirectory { tmp =>
+            val modOut = tmp / "kyo-net"
+            val jar    = modOut / "kyo-net_native0.5_3.jar"
+            writeJar(
+                jar,
+                Seq(
+                    (KyoFfiPlugin.ffiNativeCompileFlagsDir.mkString("/") + "/kyo-net-linux.flags") -> "-DPORTABLE=1\n"
+                )
+            )
+            val inBuildFile = KyoFfiPlugin.ffiNativeInBuildCompileFlagsDir.foldLeft(modOut / "classes")(_ / _) / "kyo-net-linux.flags"
+            IO.write(inBuildFile, "-I/staged/boringssl/include\n-DPORTABLE=1\n")
+
+            val flags = KyoFfiPlugin.readNativeFlagManifests(
+                Seq(jar),
+                KyoFfiPlugin.ffiNativeCompileFlagsDir,
+                KyoFfiPlugin.ffiNativeInBuildCompileFlagsDir,
+                "linux"
+            )
+            flags shouldBe Seq("-I/staged/boringssl/include", "-DPORTABLE=1")
+        }
+    }
+
+    test("readNativeFlagManifests: falls back to sibling resource_managed/main when classes lacks in-build dir") {
+        IO.withTemporaryDirectory { tmp =>
+            val modOut = tmp / "kyo-net"
+            val jar    = modOut / "kyo-net_native0.5_3.jar"
+            writeJar(jar, Seq("META-INF/MANIFEST.MF" -> "Manifest-Version: 1.0\n"))
+            val inBuildFile =
+                KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir.foldLeft(modOut / "resource_managed" / "main")(_ / _) / "kyo-net-linux.flags"
+            IO.write(inBuildFile, "-L/staged/boringssl/lib\n-lssl\n")
+
+            val flags = KyoFfiPlugin.readNativeFlagManifests(
+                Seq(jar),
+                KyoFfiPlugin.ffiNativeLinkFlagsDir,
+                KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir,
+                "linux"
+            )
+            flags shouldBe Seq("-L/staged/boringssl/lib", "-lssl")
+        }
+    }
+
+    test("readNativeFlagManifests: reads portable flags directly from published jars filtered by targetOs") {
+        IO.withTemporaryDirectory { tmp =>
+            val jar = tmp / "repo" / "kyo-net_native0.5_3-1.0.0.jar"
+            writeJar(
+                jar,
+                Seq(
+                    (KyoFfiPlugin.ffiNativeLinkFlagsDir.mkString("/") + "/kyo-net-linux.flags") -> "-Wl,-Bstatic\n-luring\n-Wl,-Bdynamic\n",
+                    (KyoFfiPlugin.ffiNativeLinkFlagsDir.mkString("/") + "/kyo-net-darwin.flags") -> "-lc++\n"
+                )
+            )
+            val linuxFlags = KyoFfiPlugin.readNativeFlagManifests(
+                Seq(jar),
+                KyoFfiPlugin.ffiNativeLinkFlagsDir,
+                KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir,
+                "linux"
+            )
+            linuxFlags shouldBe Seq("-Wl,-Bstatic", "-luring", "-Wl,-Bdynamic")
+            val darwinFlags = KyoFfiPlugin.readNativeFlagManifests(
+                Seq(jar),
+                KyoFfiPlugin.ffiNativeLinkFlagsDir,
+                KyoFfiPlugin.ffiNativeInBuildLinkFlagsDir,
+                "darwin"
+            )
+            darwinFlags shouldBe Seq("-lc++")
+        }
     }
 }
 

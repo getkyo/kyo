@@ -1,7 +1,5 @@
-import org.portablescala.sbtplatformdeps.PlatformDepsPlugin.autoImport.platformDepsCrossVersion
 import org.scalajs.linker.interface.ESVersion
 import org.scalajs.linker.interface.ModuleKind
-import org.scalajs.sbtplugin.ScalaJSCrossVersion
 import org.scalajs.sbtplugin.ScalaJSPlugin
 import org.scalajs.sbtplugin.ScalaJSPlugin.autoImport.scalaJSLinkerConfig
 import sbt.*
@@ -35,10 +33,12 @@ case object WasmPlatform extends Platform {
                     .withModuleKind(ModuleKind.ESModule)
             },
             // Give kyo's own wasm artifacts a distinct coordinate the way the ScalaJS and ScalaNative platforms do for theirs. External
-            // `%%%` dependencies stay on `_sjs1`, since no upstream Scala.js library publishes a wasm build yet and the `_sjs1` artifacts
-            // link to WasmGC unchanged.
+            // `%%` dependencies stay on `_sjs1` via ScalaJSPlugin's `platform` setting, since no upstream Scala.js library publishes a
+            // wasm build yet and the `_sjs1` artifacts link to WasmGC unchanged.
+            // Because ScalaJSPlugin sets `platform := "sjs1"`, give wasm its own outputPath so JS and Wasm subprojects never collide
+            // under sbt 2's unified `target/out/sjs1/...` directory.
             crossVersion                     := wasmCrossVersion,
-            platformDepsCrossVersion         := ScalaJSCrossVersion.binary,
+            sbt.Keys.outputPath              := s"sjs1-wasm/scala-${sbt.Keys.scalaVersion.value}/${sbt.Keys.moduleName.value}",
             sbt.Keys.publish / sbt.Keys.skip := true
         )
 }

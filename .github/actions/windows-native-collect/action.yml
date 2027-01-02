@@ -18,7 +18,7 @@ runs:
         # `lib*` glob the POSIX producers use would match nothing here and this step would report
         # having built nothing. The extension is pinned too: the MSVC link drops an import library
         # and an export file beside the DLL, and neither belongs in the pool.
-        find . -path "*/target/ffi/*-${{ inputs.os-arch }}.dll" -exec cp -n {} natives-out/ \;
+        find . \( -path "*/target/ffi/*-${{ inputs.os-arch }}.dll" -o -path "*/target/*/ffi/*-${{ inputs.os-arch }}.dll" \) -exec cp -n {} natives-out/ \;
         test -n "$(ls -A natives-out)" || { echo "producer natives-${{ inputs.os-arch }} built nothing" >&2; exit 1; }
         case "${{ inputs.os-arch }}" in
           windows-x86_64)  want=8664 ;;

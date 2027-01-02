@@ -69,7 +69,7 @@ private[sbt] object Packager {
         IO.createDirectory(destDir)
         artifacts.map { a =>
             val dest = new File(destDir, canonicalName(a.getName, os, arch))
-            Files.copy(a.toPath, dest.toPath, StandardCopyOption.REPLACE_EXISTING)
+            copyIfChanged(a, dest)
             dest
         }
     }
@@ -90,8 +90,21 @@ private[sbt] object Packager {
         IO.createDirectory(bundle)
         artifacts.map { a =>
             val dest = new File(bundle, canonicalName(a.getName, os, arch))
-            Files.copy(a.toPath, dest.toPath, StandardCopyOption.REPLACE_EXISTING)
+            copyIfChanged(a, dest)
             dest
+        }
+    }
+
+    // Content-skip unchanged binaries so resource timestamps and sbt 2's cache inputs stay stable
+    // across no-change builds.
+    private def copyIfChanged(src: File, dest: File): Unit = {
+        val unchanged =
+            dest.isFile &&
+                dest.length() == src.length() &&
+                java.util.Arrays.equals(Files.readAllBytes(src.toPath), Files.readAllBytes(dest.toPath))
+        if (!unchanged) {
+            Files.copy(src.toPath, dest.toPath, StandardCopyOption.REPLACE_EXISTING)
+            ()
         }
     }
 

@@ -13,8 +13,9 @@ lazy val root = (project in file("."))
 // Write the resolved Test/javaOptions into a file so scripted can grep them.
 lazy val dumpJavaOptions = taskKey[Unit]("Write Test / javaOptions to target/test-java-options.txt")
 dumpJavaOptions := {
-    val opts = (Test / javaOptions).value
-    IO.createDirectory(target.value)
-    IO.write(target.value / "test-java-options.txt", opts.mkString("\n"))
+    val opts   = (Test / javaOptions).value
+    val outDir = (ThisBuild / baseDirectory).value / "target"
+    IO.createDirectory(outDir)
+    IO.write(outDir / "test-java-options.txt", opts.mkString("\n"))
     streams.value.log.info("[test] Test/javaOptions = " + opts.mkString(" "))
 }

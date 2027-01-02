@@ -2,7 +2,7 @@ package kyo.doctest.sbt
 
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files => NioFiles}
+import java.nio.file.Files as NioFiles
 import sbt.util.Logger
 
 /** Forks a JVM running kyo.doctest.internal.cli.Main, passing it a JSON config file and reading back a JSON result file.

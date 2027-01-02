@@ -79,10 +79,8 @@ object CallbackShapesGen {
 
     /** Task body for `Compile / sourceGenerators`. Writes both generated sources under `outDir / kyo / ffi / internal /`. */
     def generate(outDir: File): Seq[File] = {
-        val pkgDir = outDir / "kyo" / "ffi" / "internal"
-        IO.createDirectory(pkgDir)
-        val registryFile = pkgDir / "CallbackRegistryShapes.scala"
-        IO.write(registryFile, emitRegistryShapes(SHAPES))
+        val pkgDir          = outDir / "kyo" / "ffi" / "internal"
+        val registryFile    = VendoredFiles.writeIfChanged(pkgDir / "CallbackRegistryShapes.scala", emitRegistryShapes(SHAPES))
         val trampolineFiles = emitRetainedTrampolines(pkgDir, SHAPES, PoolSize)
         Seq(registryFile) ++ trampolineFiles
     }
@@ -421,13 +419,10 @@ object CallbackShapesGen {
     // ---------- RetainedTrampolines_<SHAPE>.scala (one per shape) ----------
 
     /** Emit one file per shape to avoid JVM class-size limits when PoolSize is large. */
-    def emitRetainedTrampolines(pkgDir: File, shapes: List[CallbackShape], poolSize: Int): Seq[File] = {
+    def emitRetainedTrampolines(pkgDir: File, shapes: List[CallbackShape], poolSize: Int): Seq[File] =
         shapes.map { s =>
-            val file = pkgDir / s"RetainedTrampolines_${s.name}.scala"
-            IO.write(file, emitRetainedTrampolinesForShape(s, poolSize))
-            file
+            VendoredFiles.writeIfChanged(pkgDir / s"RetainedTrampolines_${s.name}.scala", emitRetainedTrampolinesForShape(s, poolSize))
         }
-    }
 
     private def emitRetainedTrampolinesForShape(s: CallbackShape, poolSize: Int): String = {
         val sb       = new StringBuilder

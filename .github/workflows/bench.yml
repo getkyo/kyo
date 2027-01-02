@@ -82,20 +82,21 @@ jobs:
       - name: run
         run: |
           IFS=', ' read -r -a array <<< "$PE"
+          SBT_CMDS="kyo-benchJVM/Jmh/clean"
           for EVENT in "${array[@]}"
           do
             ESCAPED_EVENT=$(printf '%q' "$EVENT")
-            scripts/sbt.sh compile "kyo-benchJVM/jmh:clean;kyo-benchJVM/jmh:run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof \"async:event=$ESCAPED_EVENT;output=flamegraph\" $SE"
+            SBT_CMDS="$SBT_CMDS; kyo-benchJVM/Jmh/run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof \"async:event=$ESCAPED_EVENT;output=flamegraph\" $SE"
           done
-          
-          scripts/sbt.sh compile "kyo-benchJVM/jmh:clean;kyo-benchJVM/jmh:run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof gc -rf json $SE"
+          SBT_CMDS="$SBT_CMDS; kyo-benchJVM/Jmh/run -wi $WI -i $MI -r $IT -w $IT -f $FK -t $TH -foe true -prof gc -rf json $SE"
+          scripts/sbt.sh compile "$SBT_CMDS"
 
       - name: prepare results
         run: |
           short_sha=$(echo "${{ github.sha }}" | cut -c 1-7)
           mkdir -p output/
-          cp -r kyo-bench/.jvm/jmh-result.json "output/#${short_sha}-jmh-result.json"
-          cp -r kyo-bench/.jvm/kyo.bench.* output/
+          cp -R kyo-bench/.jvm/jmh-result.json "output/#${short_sha}-jmh-result.json"
+          cp -R kyo-bench/.jvm/kyo.bench.* output/
           rm -rf output/**/*reverse.html
           while IFS= read -r -d '' file; do
             newfile="${file%-*flame-*-forward.html}"

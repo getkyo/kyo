@@ -1,8 +1,7 @@
 package kyo.test.sbt
 
-import org.portablescala.sbtplatformdeps.PlatformDepsPlugin.autoImport._
-import sbt._
-import sbt.Keys._
+import sbt.*
+import sbt.Keys.*
 
 /** sbt AutoPlugin that wires kyo-test into external projects and automatically adds the matching `kyo-test-runner` dependency.
   *
@@ -36,6 +35,6 @@ object SbtKyoTestPlugin extends AutoPlugin {
 
     override def projectSettings: Seq[Setting[?]] = Seq(
         libraryDependencies += ("io.getkyo" %% "kyo-test-runner" % BuildInfo.kyoVersion % Test)
-            .cross(platformDepsCrossVersion.value)
+            .cross(SbtCompat.platformCrossVersion.value)
     )
 }

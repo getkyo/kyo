@@ -1148,7 +1148,7 @@ The generated code is on disk, navigable in IDEs, and shows up in stack traces.
 
 **4. Runtime loading.** `Ffi.load[T]` extracts the shared library from the JAR to a temp directory, loads it via `System.loadLibrary` (JVM), linker (Native), or `koffi.load` (JS), and instantiates the generated impl via reflective construction. The impl is cached per trait; subsequent `Ffi.load` calls return the same instance.
 
-**Plugin architecture.** The sbt plugin is a Scala 2.12 plugin (sbt's own compile target). The Scala 3 codegen is bundled as opaque resources inside the plugin JAR; at task-execution time the plugin extracts the bundled JARs to a cache directory and constructs a fresh classloader to invoke the codegen reflectively. There is no user-visible Scala 3 dependency beyond what `kyo-ffi` itself pulls in.
+**Plugin architecture.** The sbt plugin is cross-built for sbt 1 (Scala 2.12) and sbt 2 (Scala 3). At task-execution time the plugin resolves the matching `kyo-ffi-codegen` JARs and constructs an isolated classloader to invoke the Scala 3 codegen reflectively. There is no user-visible Scala 3 dependency beyond what `kyo-ffi` itself pulls in.
 
 **Memory model.** `Buffer[A]` and `Handle[A]` are backed by `UnsafeBuffer` from kyo-data, an abstract class with platform subclasses: `JvmUnsafeBuffer` wrapping `MemorySegment`, `NativeUnsafeBuffer` wrapping `Ptr[Byte]`, and `JsUnsafeBuffer` wrapping a `Uint8Array` + `DataView` pair. This foundation is shared with kyo-offheap's `Memory[A]`. String parameters are encoded into a per-thread scratch arena (auto-growing from 64 KiB to 4 MiB) and freed when the call returns; array parameters are zero-copy for non-blocking calls and copied to scratch for blocking calls.
 

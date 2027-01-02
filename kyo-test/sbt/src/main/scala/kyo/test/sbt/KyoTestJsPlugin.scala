@@ -1,8 +1,8 @@
 package kyo.test.sbt
 
 import org.scalajs.sbtplugin.ScalaJSPlugin
-import sbt._
-import sbt.Keys._
+import sbt.*
+import sbt.Keys.*
 
 /** Auto-triggered companion that swaps the JVM framework for the Scala.js framework on any project where both [[KyoTestPlugin]] and
   * `ScalaJSPlugin` are enabled.

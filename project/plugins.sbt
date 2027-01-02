@@ -16,12 +16,10 @@ addSbtPlugin("com.github.sbt" % "sbt-git" % "2.2.0")
 // these on the meta-build's compile classpath too; see project/build.sbt.
 addSbtPlugin("org.portable-scala" % "sbt-scalajs-crossproject"      % "1.4.0")
 addSbtPlugin("org.scala-js"       % "sbt-scalajs"                   % "1.22.0")
-addSbtPlugin("org.scala-native"   % "sbt-scala-native"              % "0.5.12")
+addSbtPlugin("org.scala-native"   % "sbt-scala-native"              % "0.5.13")
 addSbtPlugin("org.portable-scala" % "sbt-scala-native-crossproject" % "1.4.0")
-// sbt-projectmatrix backs kyo-compat's per-backend row generation.
-addSbtPlugin("com.eed3si9n" % "sbt-projectmatrix" % "0.11.0")
 
-addSbtPlugin("org.scoverage" % "sbt-scoverage" % "2.4.4")
+addSbtPlugin("org.scoverage" % "sbt-scoverage" % "2.4.5")
 
 addSbtPlugin("com.typesafe" % "sbt-mima-plugin" % "1.2.1")
 
@@ -45,5 +43,5 @@ addSbtPlugin("com.github.sbt" % "sbt-unidoc" % "0.6.1")
 
 Compile / unmanagedSourceDirectories ++= {
     val pluginRoot = baseDirectory.value.getParentFile / "kyo-ffi" / "plugin"
-    Seq(pluginRoot / "src" / "main" / "scala")
+    Seq(pluginRoot / "src" / "main" / "scala", pluginRoot / "src" / "main" / "scala-3")
 }

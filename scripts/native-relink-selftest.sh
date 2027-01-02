@@ -43,8 +43,8 @@ if [ "${1:-}" = "--self-test" ]; then
     SELFDIR=$(mktemp -d)
     trap 'rm -rf "$SELFDIR"' EXIT
 
-    WORKDIR_REL="kyo-data/native/target/scala-3.x/native-test"
-    CLASSES_REL="kyo-data/native/target/scala-3.x/classes"
+    WORKDIR_REL="target/out/native0.5/scala-3.x/kyo-data/native-test"
+    CLASSES_REL="target/out/native0.5/scala-3.x/kyo-data/classes"
 
     # Build a fake repo whose layout matches what the real script discovers, plus a stub sbt whose
     # behaviour per invocation is read from a scenario file. The stub emulates the build AND the
@@ -140,7 +140,7 @@ STUB
 
     # 1b. Both links start sbt with the link role's heap, as ci-test.sh's link batches do.
     link_heap=$(. "$(dirname "$SELF")/sbt-heap-lib.sh" 2>/dev/null; sbt_heap link)
-    if [ -n "$link_heap" ] && [ "$(grep -cxF -- "$link_heap kyo-dataNative/Test/nativeLink" "$SELFDIR/repo/calls.log")" = 2 ]
+    if [ -n "$link_heap" ] && [ "$(grep -cxF -- "--server $link_heap kyo-dataNative/Test/nativeLink" "$SELFDIR/repo/calls.log")" = 2 ]
     then record ok "both links run with the link role's heap"
     else record no "both links run with the link role's heap"; fi
 
@@ -169,10 +169,21 @@ STUB
     if exit_is 1 && out_has "did not rebuild"; then record ok "a skipped relink fails as vacuous"
     else record no "a skipped relink fails as vacuous"; fi
 
-    # 6. No .nir on the classpath is a setup error, distinct from a build failure.
+    # 6. No exported jar and no .nir on the classpath is a setup error, distinct from a build failure.
     make_fixture; make_sbt_stub 0 0 clean; rm -f "$SELFDIR/repo/$CLASSES_REL/kyo/Sample.nir"; run_harness
-    if exit_is 2 && links_run 1; then record ok "a classpath with no .nir exits 2"
-    else record no "a classpath with no .nir exits 2"; fi
+    if exit_is 2 && links_run 1; then record ok "a classpath with no jar or .nir exits 2"
+    else record no "a classpath with no jar or .nir exits 2"; fi
+
+    # 6b. Under sbt 2 exportJars, the exported jar is touched instead of classes/*.nir (skipping publish jars).
+    make_fixture; make_sbt_stub 0 0 clean
+    rm -f "$SELFDIR/repo/$CLASSES_REL/kyo/Sample.nir"
+    : > "$SELFDIR/repo/target/out/native0.5/scala-3.x/kyo-data/kyo-data_native0.5_3-1.0.0-SNAPSHOT.jar"
+    : > "$SELFDIR/repo/target/out/native0.5/scala-3.x/kyo-data/kyo-data_native0.5_3-sources.jar"
+    : > "$SELFDIR/repo/target/out/native0.5/scala-3.x/kyo-data/kyo-data_native0.5_3.jar"
+    run_harness
+    if exit_is 0 && links_run 2 && out_has "kyo-data_native0.5_3.jar"; then
+        record ok "sbt 2 exported jar invalidates build-checksum without loose .nir files"
+    else record no "sbt 2 exported jar invalidates build-checksum without loose .nir files"; fi
 
     # Linux must inspect the ELF stack after both real links; Darwin skips this check.
     make_fixture; make_sbt_stub 0 0 clean; echo Linux > "$SELFDIR/repo/os"; run_harness
@@ -199,7 +210,7 @@ STUB
 
     echo ""
     echo "Results: $PASS/$TOTAL passed, $FAIL failed"
-    [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 13 ]
+    [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ]
     exit $?
 fi
 
@@ -219,16 +230,19 @@ fail() { echo "=== [native-relink] FAILED: $* ===" >&2; exit "${2:-1}"; }
 # The single sbt invocation shape under test. CI=1 is what arms the `native-settings` drop hook, which
 # reads the environment rather than a setting.
 link() {
-    log "$1: CI=1 $SBT_CMD $HEAP $PROJECT/Test/nativeLink"
-    ( cd "$ROOT" && CI=1 "$SBT_CMD" "$HEAP" "$PROJECT/Test/nativeLink" ) 2>&1 | tee "$LOG"
+    log "$1: CI=1 $SBT_CMD --server $HEAP $PROJECT/Test/nativeLink"
+    ( cd "$ROOT" && CI=1 "$SBT_CMD" --server "$HEAP" "$PROJECT/Test/nativeLink" ) 2>&1 | tee "$LOG"
     return "${PIPESTATUS[0]}"
 }
 
-# Newest <module>/native/target/scala-*/<name>, so a repo carrying more than one Scala version resolves
-# to the one the link just wrote.
+# Newest Native output directory for <name>, supporting sbt 2's unified target/out/native*/scala-*/<module>/
+# layout as well as sbt 1's <module>/native/target/scala-*/ layout.
 resolve() {
     local name="$1" newest="" candidate
-    for candidate in "$ROOT/$MODULE"/native/target/scala-*/"$name"; do
+    for candidate in \
+        "$ROOT"/target/out/native*/scala-*/"$MODULE"/"$name" \
+        "$ROOT"/target/out/native*/scala-*/"$PROJECT"/"$name" \
+        "$ROOT/$MODULE"/native/target/scala-*/"$name"; do
         [ -e "$candidate" ] || continue
         [ -z "$newest" ] && newest="$candidate"
         [ "$candidate" -nt "$newest" ] && newest="$candidate"
@@ -277,20 +291,38 @@ log "module $MODULE"
 link "first link" || fail "first link of $PROJECT/Test/nativeLink"
 
 WORKDIR="$(resolve native-test)"
-[ -n "$WORKDIR" ] || fail "no native-test work directory under $MODULE/native/target/scala-*"
+[ -n "$WORKDIR" ] || fail "no native-test work directory under target/out/native*/scala-*/$MODULE or $MODULE/native/target/scala-*"
 assert_pruned "$WORKDIR" "first link"
 assert_non_executable_stack "first link"
 
-CLASSES="$(resolve classes)"
-[ -n "$CLASSES" ] || fail "no classes directory under $MODULE/native/target/scala-*" 2
-NIR="$(find "$CLASSES" -name '*.nir' -type f 2>/dev/null | head -n1)"
-[ -n "$NIR" ] || fail "no .nir on $MODULE's Native classpath, nothing to invalidate" 2
+# Find an entry on the module's Native Test classpath whose mtime Scala Native hashes into
+# `build-checksum`. Under sbt 2 (`exportJars := true` by default), `Test / fullClasspath` carries
+# the exported jar (`<module>_native*_<sv>.jar`) rather than loose `classes/*.nir`; under sbt 1
+# (or `exportJars := false`), it carries `classes/*.nir`. Prefer the exported jar when present
+# alongside `native-test`, falling back to a `.nir` under `classes/`.
+CP_ENTRY=""
+OUTDIR="$(dirname "$WORKDIR")"
+for jar in "$OUTDIR/${MODULE}"_native*.jar; do
+    [ -f "$jar" ] || continue
+    suffix="${jar#"$OUTDIR/${MODULE}_native"}"
+    case "$suffix" in
+        *-*) continue ;;
+    esac
+    CP_ENTRY="$jar"
+    break
+done
+if [ -z "$CP_ENTRY" ]; then
+    CLASSES="$(resolve classes)"
+    [ -n "$CLASSES" ] || fail "no classes directory or exported jar under target/out/native*/scala-*/$MODULE or $MODULE/native/target/scala-*" 2
+    CP_ENTRY="$(find "$CLASSES" -name '*.nir' -type f 2>/dev/null | head -n1)"
+fi
+[ -n "$CP_ENTRY" ] || fail "no exported jar or .nir on $MODULE's Native classpath, nothing to invalidate" 2
 
 # Bump one classpath mtime and nothing else. Scala Native's build-skip checksum covers classpath
 # mtimes, so this forces a real rebuild; the NIR bytes are untouched, so every compilation unit looks
 # unchanged to incremental codegen. That combination is what a CI relink hits and what #1821 broke.
-log "invalidating the build-skip checksum: touch ${NIR#"$ROOT"/}"
-touch "$NIR"
+log "invalidating the build-skip checksum: touch ${CP_ENTRY#"$ROOT"/}"
+touch "$CP_ENTRY"
 
 link "relink" || fail "relink of $PROJECT/Test/nativeLink after the intermediates drop (see issue #1821)"
 

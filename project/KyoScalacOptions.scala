@@ -109,5 +109,6 @@ object ScalacOptions {
     ): Seq[String] =
         proposedScalacOptions.toList
             .filter(_.isSupported(scalaVersion))
+            .sortBy(opt => (opt.option, opt.args.mkString("\u0000")))
             .flatMap(opt => opt.option :: opt.args)
 }

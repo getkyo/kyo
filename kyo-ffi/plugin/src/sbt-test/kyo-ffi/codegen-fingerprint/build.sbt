@@ -21,7 +21,7 @@ lazy val root = (project in file("."))
             val generated = ffiGenerate.value
             if (generated.isEmpty) sys.error("ffiGenerate produced no sources; cannot inspect config.hash")
             val sentinels =
-                (target.value ** "config.hash").get.filter(_.getParentFile.getName == "kyo-ffi-generate")
+                (target.value ** "config.hash").get().filter(_.getParentFile.getName == "kyo-ffi-generate")
             if (sentinels.isEmpty) sys.error("no kyo-ffi-generate/config.hash sentinel found under target/")
             sentinels.foreach { f =>
                 val content = IO.read(f)

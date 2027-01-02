@@ -89,7 +89,7 @@ jobs:
         if: steps.plan.outputs.scoped != 'true' || steps.plan.outputs.jvm != ''
         shell: bash
         run: |
-          mapfile -t natives < <(find . -path '*/target/ffi/lib*-linux-*.so' -not -name '*-linux-musl-*' | sort)
+          mapfile -t natives < <(find . \( -path '*/target/ffi/lib*-linux-*.so' -o -path '*/target/*/ffi/lib*-linux-*.so' \) -not -name '*-linux-musl-*' | sort)
           if [ ${#natives[@]} -eq 0 ]; then
             echo "no glibc native was compiled for this plan"
           else

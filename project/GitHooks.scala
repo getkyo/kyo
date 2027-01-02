@@ -15,7 +15,7 @@ object GitHooks {
     val repoHooks = "scripts/hooks"
 
     def enable(root: File, log: Logger): Unit =
-        if (new File(root, repoHooks).isDirectory) {
+        if (new File(root, repoHooks).isDirectory && !alreadyConfigured(root)) {
             def git(args: String*): Option[String] =
                 Try(Process("git" +: args, root).!!(ProcessLogger(_ => ()))).toOption.map(_.trim)
             git("rev-parse", "--git-common-dir").foreach { commonDir =>
@@ -34,6 +34,41 @@ object GitHooks {
                 }
             }
         }
+
+    // Fast path: read the repository's common git config directly instead of spawning `git`
+    // subprocesses on every sbt load once `core.hooksPath = scripts/hooks` is already set.
+    private def alreadyConfigured(root: File): Boolean =
+        Try {
+            val dotGit = new File(root, ".git")
+            val gitDir =
+                if (dotGit.isDirectory) Some(dotGit)
+                else if (dotGit.isFile) {
+                    val line = sbt.IO.read(dotGit).trim
+                    if (line.startsWith("gitdir:")) Some(canonical(root, line.drop("gitdir:".length).trim))
+                    else None
+                } else None
+            gitDir.exists { dir =>
+                val commonDirFile = new File(dir, "commondir")
+                val commonDir     =
+                    if (commonDirFile.isFile) canonical(dir, sbt.IO.read(commonDirFile).trim)
+                    else dir
+                val configFile = new File(commonDir, "config")
+                if (!configFile.isFile) false
+                else {
+                    var inCore = false
+                    sbt.IO.readLines(configFile).exists { raw =>
+                        val line = raw.trim
+                        if (line.startsWith("[")) {
+                            inCore = line.equalsIgnoreCase("[core]")
+                            false
+                        } else if (inCore && line.startsWith("hooksPath")) {
+                            val eq = line.indexOf('=')
+                            eq >= 0 && line.substring(eq + 1).trim == repoHooks
+                        } else false
+                    }
+                }
+            }
+        }.getOrElse(false)
 
     private def canonical(root: File, path: String): File = {
         val file = new File(path)

@@ -289,16 +289,33 @@ private[runner] object LeakCheck:
         current
     end awaitFdDrain
 
-    /** True when running inside an sbt forked test JVM (`sbt.ForkMain`), the only JVM where end-of-run leak detection is both sound (the fork
-      * holds only this run's resources) and safe to fail by exit (failing the main sbt JVM would take sbt down). Two agreeing signals: the
-      * `sun.java.command` property and an `sbt.ForkMain` frame on the `main` thread. Defaults to `false` on any ambiguity, because the verdict
-      * gates an irreversible JVM-failing action.
+    private val forkedMainPrefixes: Chunk[String] =
+        Chunk(
+            "sbt.ForkMain",
+            "sbt.internal.worker1.WorkerMain",
+            "sbt.internal.worker1.ForkTestMain"
+        )
+
+    /** Pure predicate behind [[isForked]]: true when `command` (typically `sun.java.command`) or any class name on the `main` thread
+      * stack starts with a known sbt forked-test entry point (`sbt.ForkMain` on sbt 1, `sbt.internal.worker1.WorkerMain` or
+      * `sbt.internal.worker1.ForkTestMain` on sbt 2).
+      */
+    def isForkedMain(command: Maybe[String], mainThreadClasses: Iterable[String]): Boolean =
+        command.exists(cmd => forkedMainPrefixes.exists(cmd.startsWith)) ||
+            mainThreadClasses.exists(cls => forkedMainPrefixes.exists(cls.startsWith))
+
+    /** True when running inside an sbt forked test JVM (`sbt.ForkMain` on sbt 1, `sbt.internal.worker1.WorkerMain` /
+      * `sbt.internal.worker1.ForkTestMain` on sbt 2), the only JVM where end-of-run leak detection is both sound (the fork holds only
+      * this run's resources) and safe to fail by exit (failing the main sbt JVM would take sbt down). Two agreeing signals: the
+      * `sun.java.command` property and a forked test entry frame on the `main` thread. Defaults to `false` on any ambiguity, because the
+      * verdict gates an irreversible JVM-failing action.
       */
     def isForked: Boolean =
-        Option(System.getProperty("sun.java.command")).exists(_.startsWith("sbt.ForkMain")) ||
-            Thread.getAllStackTraces.asScala.exists { (t, st) =>
-                (t.getName == "main") && st.exists(_.getClassName.startsWith("sbt.ForkMain"))
-            }
+        val mainClasses = Thread.getAllStackTraces.asScala.collect {
+            case (t, st) if t.getName == "main" => st.iterator.map(_.getClassName)
+        }.flatten
+        isForkedMain(Maybe(System.getProperty("sun.java.command")), mainClasses)
+    end isForked
 
     /** Descriptor targets open at `done()` that were not open at construction and are neither benign ([[benignFd]]) nor allowlisted: a socket,
       * pipe, or file a leaf opened and never closed. Diffing against the baseline excludes the fork's own startup descriptors, like the

@@ -1,8 +1,8 @@
 package kyo.test.sbt
 
 import org.scalatest.funsuite.AnyFunSuite
-import sbt._
-import sbt.Keys._
+import sbt.*
+import sbt.Keys.*
 
 // ScalaTest bootstrap: this file tests an sbt plugin using sbt APIs; kyo-test framework is not available in the sbt plugin test scope.
 class SbtKyoTestPluginTest extends AnyFunSuite {

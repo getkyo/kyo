@@ -50,8 +50,18 @@ class TastyPropertyClasspathScanTest extends kyo.test.Test[Any]:
                         entry.parent.foreach(parent => discard(accumulator += parent.toString))
             }
         TestClasspaths.all.foreach { root =>
-            val dir = Path(root)
-            if dir.unsafe.exists()(using summon[AllowUnsafe], Frame.internal).getOrThrow && dir.unsafe.isDirectory() then recurse(dir)
+            val entry = Path(root)
+            if entry.unsafe.exists()(using summon[AllowUnsafe], Frame.internal).getOrThrow then
+                if entry.unsafe.isDirectory() then recurse(entry)
+                else
+                    val normalized = root.replace('\\', '/')
+                    val fileName   = entry.name.getOrElse("")
+                    if fileName.startsWith("kyo-") && fileName.endsWith(".jar") &&
+                        !fileName.endsWith("-tests.jar") && !normalized.contains("fixtures")
+                    then
+                        discard(accumulator += root)
+                    end if
+            end if
         }
         accumulator.toList.sorted
     end discoverKyoClasspathRoots

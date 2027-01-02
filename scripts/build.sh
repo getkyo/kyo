@@ -423,8 +423,8 @@ run_in_container() {
     # content-addressed. KYO_BUILD_NO_CACHE forces the cold path for anyone who wants to reproduce a from-scratch fetch.
     if [ -z "${KYO_BUILD_NO_CACHE:-}" ]; then
         local cache="${KYO_BUILD_CACHE:-$HOME/.cache/kyo-build-container}"
-        mkdir -p "$cache/coursier" "$cache/sbt" "$cache/ivy"
-        args+=(-v "$cache/coursier:/root/.cache/coursier" -v "$cache/sbt:/root/.sbt" -v "$cache/ivy:/root/.ivy2")
+        mkdir -p "$cache/coursier" "$cache/sbt" "$cache/sbt-cache" "$cache/ivy"
+        args+=(-v "$cache/coursier:/root/.cache/coursier" -v "$cache/sbt:/root/.sbt" -v "$cache/sbt-cache:/root/.cache/sbt" -v "$cache/ivy:/root/.ivy2")
     fi
     local envs=()
     # A UTF-8 locale, because the image defaults to POSIX and the JDK then derives an ASCII
